@@ -5,7 +5,7 @@ usage: check.py <bounty-dir> <solution.tar.gz> [--json out.json]
 
 Steps
   1. statement integrity: Bounty.lean must match the sha256 in bounty.json
-  2. archive hygiene: plain .lean files only, no paths outside the root, no Bounty.lean
+  2. archive hygiene: plain .lean files only (macOS ._* metadata is skipped), no paths outside the root, no Bounty.lean
   3. token blacklist in code (FORBIDDEN_WORDS; comments ignored, strings count; exotic files scanned whole)
   4. imports: only `Bounty` and modules inside the archive
   5. build every module with no network, a time limit and a memory limit
@@ -245,6 +245,9 @@ def check(bounty_dir, archive_path):
             name = m.name[2:] if m.name.startswith('./') else m.name
             if m.isdir():
                 continue
+            base = name.rsplit('/', 1)[-1]
+            if m.isfile() and (base.startswith('._') or base == '.DS_Store'):
+                continue      # macOS tar adds AppleDouble metadata (._X) next to each file: never read or built
             if not m.isfile() or not NAME_RE.match(name) or '..' in name:
                 raise Reject(f'not allowed in archive: {m.name}')
             if name == 'Bounty.lean' or name.startswith('Bounty/') or name == 'Check.lean':

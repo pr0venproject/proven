@@ -1,6 +1,6 @@
 """Forbidden-token scan: comments are ignored the way Lean reads them, anything unclear is scanned whole.
 Every case here was compared with what Lean 4.34.0 itself treats as code."""
-import os, re, sys
+import io, os, re, sys, tarfile
 
 import pytest
 
@@ -83,3 +83,36 @@ def test_cli_lint_ignores_comments():
     assert cli.lint({'Solution.lean': b'-- the prefix\ntheorem t : True := trivial\n'}) == []
     w = cli.lint({'Solution.lean': b'theorem t : False := by\n  sorry\n'})
     assert w and 'Solution.lean:2: `sorry`' in w[0]
+
+
+LEAN_HOME = os.environ.get('LEAN_HOME', '/opt/lean-4.34.0-linux')
+PRACTICE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'bounties', '000-practice-transfer')
+SOLUTION = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'practice', 'Solution.lean')
+
+
+def _tar(entries):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w:gz') as tf:
+        for name, data in entries:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+@pytest.mark.skipif(not os.path.exists(os.path.join(LEAN_HOME, 'bin', 'lean')), reason='Lean 4.34.0 not installed')
+def test_macos_tar_metadata_is_skipped(tmp_path):
+    """bsdtar on macOS writes ._Solution.lean (AppleDouble) next to Solution.lean; that must not reject a proof."""
+    sol = open(SOLUTION, 'rb').read()
+    apple_double = b'\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ' + bytes(40)
+    arch = tmp_path / 'solution.tar.gz'
+    arch.write_bytes(_tar([('./._Solution.lean', apple_double), ('./Solution.lean', sol), ('.DS_Store', b'\x00' * 8)]))
+    v = check.check(PRACTICE, str(arch))
+    assert v['result'] == 'accepted', v
+
+
+def test_other_dotfiles_are_still_refused(tmp_path):
+    arch = tmp_path / 'solution.tar.gz'
+    arch.write_bytes(_tar([('Solution.lean', b'theorem x : True := trivial'), ('.hidden.lean', b'x')]))
+    v = check.check(PRACTICE, str(arch))
+    assert v['result'] == 'rejected' and 'not allowed in archive' in v['reason'], v
