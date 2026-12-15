@@ -470,3 +470,50 @@ def test_model_timeout_covers_a_long_answer(monkeypatch):
     assert Config.from_env().request_timeout_s >= 60000 / 80
     monkeypatch.setenv("QED1_REQUEST_TIMEOUT_S", "900")
     assert Config.from_env().request_timeout_s == 900
+
+
+def test_line_separator_in_model_text_does_not_break_the_journal(tmp_path):
+    """U+2028 is valid inside a JSON string but splitlines() treats it as a line break."""
+    from qed1.journal import Journal
+    J = Journal(tmp_path)
+    J.append({"type": "attempt", "bounty": "QED-101", "outcome": "rejected", "plan": "step one step two end"})
+    J.append({"type": "attempt", "bounty": "QED-101", "outcome": "rejected", "plan": "next"})
+    again = Journal(tmp_path)                             # what a restart or the operator's command reads
+    assert len(again.entries) == 2 and again.entries[0]["plan"] == "step one step two end"
+    assert again.verify()[0]
+    pub = (tmp_path / "public" / "attempts.jsonl").read_text(encoding="utf-8")
+    assert len(pub.splitlines()) == 2                     # escaped on disk, so even splitlines() is safe
+
+
+def test_unfinished_line_is_set_aside_not_glued_to(tmp_path):
+    from qed1.journal import Journal
+    J = Journal(tmp_path)
+    J.append({"type": "attempt", "bounty": "QED-101", "outcome": "rejected"})
+    with open(tmp_path / "attempts.jsonl", "ab") as f:    # a write cut off by a crash
+        f.write(b'{"type": "attempt", "bou')
+    J2 = Journal(tmp_path)
+    J2.append({"type": "attempt", "bounty": "QED-101", "outcome": "rejected"})
+    again = Journal(tmp_path)
+    assert len(again.entries) == 2 and again.verify()[0]
+    side = list(tmp_path.glob("attempts.broken-*.bin"))
+    assert len(side) == 1 and side[0].read_bytes() == b'{"type": "attempt", "bou'
+
+
+def test_summary_writes_do_not_collide(tmp_path):
+    import threading
+    from qed1.journal import _atomic_write
+    errors = []
+
+    def writer(n):
+        try:
+            for i in range(200):
+                _atomic_write(tmp_path / "qed1.json", f'{{"w": {n}, "i": {i}}}'.encode())
+        except Exception as e:
+            errors.append(e)
+    ts = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert errors == [] and json.loads((tmp_path / "qed1.json").read_text())["i"] == 199
+    assert not list(tmp_path.glob("*.tmp"))

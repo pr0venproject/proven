@@ -196,22 +196,30 @@ def process_next(ctx: Ctx) -> bool:
         except Exception:
             # e.g. the database was locked or the disk full: the transaction rolled back, nothing was saved.
             # Put the job back so the check runs again; if even that fails, requeue_orphaned picks it up later.
-            log.exception("job %s: could not save the verdict, back to the queue", job["id"])
-            _release(conn, job, commit)
+            log.exception("job %s: could not save the verdict (attempt %s)", job["id"], job["attempts"])
+            _release(conn, ctx, job, commit)
         return True
     finally:
         conn.close()
 
 
-def _release(conn, job, commit) -> None:
+def _release(conn, ctx: Ctx, job, commit) -> None:
+    """After a failed save: back to the queue for a quick retry, or, once the quick retries are used up, parked
+    as 'stalled' (keeps its place, retried every stall_retry_s) so a save that keeps failing cannot hold the queue."""
+    stall = job["attempts"] >= ctx.settings.check_max_attempts
+    state = "stalled" if stall else "queued"
+    now = ctx.clock()
     try:
         with db.tx(conn):
             if conn.execute("SELECT 1 FROM verdicts WHERE commit_id = ?", (commit["id"],)).fetchone():
                 return                                   # it was saved after all
-            conn.execute("UPDATE jobs SET status = 'queued' WHERE id = ? AND status = 'running'", (job["id"],))
-            conn.execute("UPDATE commits SET state = 'queued' WHERE id = ? AND state = 'checking'", (commit["id"],))
+            conn.execute("UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+                         (state, "could not save the verdict", now if stall else None, job["id"]))
+            conn.execute("UPDATE commits SET state = ? WHERE id = ? AND state = 'checking'", (state, commit["id"]))
+            if stall:
+                db.log_event(conn, now, "check-stalled", commit["bounty_id"], commit["id"], "could not save the verdict")
     except Exception:
-        log.exception("job %s: could not put it back in the queue now; it will be recovered later", job["id"])
+        log.exception("job %s: could not release it now; requeue_orphaned will pick it up", job["id"])
 
 
 def requeue_orphaned(ctx: Ctx) -> int:

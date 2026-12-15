@@ -123,6 +123,7 @@ def first_forbidden(src):
 NAME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_]*(/[A-Za-z][A-Za-z0-9_]*)*\.lean$')
 MAX_FILES, MAX_BYTES, TIME_LIMIT = 50, 2_000_000, 3600
 REPLAY_LIMIT = 600              # leanchecker, all modules together
+RULES_TIME_LIMIT = TIME_LIMIT   # the only rules.time_limit_s this checker accepts in a bounty.json
 # resident memory of the whole check; a server sets it below its own cap with QED_CHECK_MEM_MB
 MEM_LIMIT = int(os.environ.get('QED_CHECK_MEM_MB') or 8192) * 1024**2
 # Address space is only a backstop: every Lean worker thread reserves a 1 GiB region it mostly never
@@ -237,6 +238,9 @@ def check(bounty_dir, archive_path):
         stmt = open(os.path.join(bounty_dir, 'Bounty.lean'), 'rb').read()
         if sha256(stmt) != meta['statement_sha256']:
             raise Fault('statement hash mismatch — the bounty file was changed')
+        tl = (meta.get('rules') or {}).get('time_limit_s', RULES_TIME_LIMIT)
+        if tl != RULES_TIME_LIMIT:
+            raise Fault(f'rules.time_limit_s is {tl!r}, but this checker applies only {RULES_TIME_LIMIT} s')
         raw = open(archive_path, 'rb').read()
         v['archive_sha256'] = sha256(raw)
 

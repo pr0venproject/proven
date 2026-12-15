@@ -503,3 +503,44 @@ def test_job_stuck_in_running_is_recovered_without_a_restart(make_harness, tmp_p
     qed.clock.advance(seconds=6001)
     qed.work()
     assert qed.get_commit(r["id"])["state"] == "accepted"
+
+
+def test_a_save_that_keeps_failing_does_not_hold_the_queue(make_harness, tmp_path, monkeypatch):
+    import sqlite3
+    from app import worker
+    qed = make_harness(checker=_accepting_checker(tmp_path))
+    a, b = qed.archive("-- a\n"), qed.archive("-- b\n")
+    r1, r2 = qed.commit(a), qed.commit(b, bounty="QED-005")
+    qed.reveal(r1["id"], a)
+    qed.reveal(r2["id"], b)
+    real = worker._record
+    broken = {"on": True}
+
+    def flaky(conn, ctx, job, commit, b_, verdict):
+        if broken["on"] and commit["id"] == r1["id"]:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(conn, ctx, job, commit, b_, verdict)
+    monkeypatch.setattr(worker, "_record", flaky)
+    out = qed.work()                                      # finishes: no endless retry of the first job
+    assert out["processed"] <= 4
+    assert qed.get_commit(r2["id"])["state"] == "accepted"     # the other job got its turn
+    c = qed.get_commit(r1["id"])
+    assert c["state"] == "stalled" and c["job"]["attempts"] == 3 and c["verdict"] is None
+    broken["on"] = False                                  # the database is fine again
+    qed.clock.advance(seconds=601)
+    qed.work()
+    assert qed.get_commit(r1["id"])["state"] == "accepted"
+    assert len(qed.c.get(f"/api/verdicts?commit_id={r1['id']}").json()) == 1
+
+
+def test_agent_history_survives_line_separators_and_a_half_written_line(make_harness, tmp_path):
+    qed = make_harness()
+    d = qed.ctx.settings.agent_public_dir or (qed.ctx.settings.data_dir / "agent")
+    d.mkdir(parents=True, exist_ok=True)
+    import json as _j
+    e1 = _j.dumps({"seq": 1, "type": "attempt", "bounty": "QED-004", "plan": "a\u2028b"}, ensure_ascii=False)
+    e2 = _j.dumps({"seq": 2, "type": "attempt", "bounty": "QED-004", "plan": "c"})
+    (d / "attempts.jsonl").write_text(e1 + "\n" + e2 + "\n" + '{"seq": 3, "ty', encoding="utf-8")
+    r = qed.c.get("/api/agent/attempts")
+    assert r.status_code == 200, r.text
+    assert [e["seq"] for e in r.json()] == [2, 1] and r.json()[1]["plan"] == "a\u2028b"

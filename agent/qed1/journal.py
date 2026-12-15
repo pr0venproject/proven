@@ -17,7 +17,9 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,9 +46,25 @@ def iso(ts: float) -> str:
 
 
 def _atomic_write(path: Path, data: bytes):
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    """Write a whole file in one step. Each call has its own temp file, so two writers never collide."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def jsonl(e: dict) -> str:
+    """One JSONL line. U+2028/U+2029 are escaped: they are valid inside JSON strings, but many line readers
+    (Python's str.splitlines among them) treat them as line breaks."""
+    return json.dumps(e, ensure_ascii=False).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029") + "\n"
 
 
 class Journal:
@@ -75,7 +93,7 @@ class Journal:
             f.seek(self._read_bytes)
             chunk = f.read(size - self._read_bytes)
         end = chunk.rfind(b"\n") + 1                     # a line still being written is read next time
-        for line in chunk[:end].decode("utf-8").splitlines():
+        for line in chunk[:end].decode("utf-8").split("\n"):      # LF only: never splitlines()
             if line.strip():
                 self.entries.append(json.loads(line))
         self._read_bytes += end
@@ -93,9 +111,28 @@ class Journal:
         lock = self._locked()
         try:
             self.refresh()
+            self._set_aside_broken_tail()
             return self._append(e)
         finally:
             lock.close()                                  # closing releases the lock
+
+    def _set_aside_broken_tail(self) -> None:
+        """Under the lock nobody else is writing, so bytes after the last complete line are what is left of
+        an interrupted write. Keep them in a side file and cut them off, so the next entry starts a clean line."""
+        try:
+            size = self.path.stat().st_size
+        except FileNotFoundError:
+            return
+        if size <= self._read_bytes:
+            return
+        with open(self.path, "rb+") as f:
+            f.seek(self._read_bytes)
+            tail = f.read()
+            side = self.dir / f"attempts.broken-{int(self.clock())}.bin"
+            side.write_bytes(tail)
+            f.truncate(self._read_bytes)
+        logging.getLogger("qed1.journal").warning("journal ended with an unfinished line (%s bytes): moved to %s",
+                                                  len(tail), side.name)
 
     def _append(self, e: dict) -> dict:
         e = dict(e)
@@ -105,7 +142,7 @@ class Journal:
         if "code" in e and e["code"] is not None:
             e["code_sha256"] = hashlib.sha256(e["code"].encode("utf-8")).hexdigest()
         e["hash"] = entry_hash(self.head, e)
-        line = (json.dumps(e, ensure_ascii=False) + "\n").encode("utf-8")
+        line = jsonl(e).encode("utf-8")
         with open(self.path, "ab") as f:
             f.write(line)
             f.flush()
@@ -114,14 +151,14 @@ class Journal:
         self.entries.append(e)
         self.head = e["hash"]
         with open(self.pub / "attempts.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(self.redact(e), ensure_ascii=False) + "\n")
+            f.write(jsonl(self.redact(e)))
         return e
 
     def rewrite_public_log(self):
         lock = self._locked()
         try:
             self.refresh()
-            data = "".join(json.dumps(self.redact(e), ensure_ascii=False) + "\n" for e in self.entries)
+            data = "".join(jsonl(self.redact(e)) for e in self.entries)
             _atomic_write(self.pub / "attempts.jsonl", data.encode("utf-8"))
         finally:
             lock.close()

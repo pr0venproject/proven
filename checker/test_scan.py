@@ -157,3 +157,15 @@ def test_running_out_of_the_proofs_own_time_is_still_a_rejection(tmp_path, monke
     arch.write_bytes(_tar([('Solution.lean', open(SOLUTION, 'rb').read())]))
     v = check.check(PRACTICE, str(arch))
     assert v['result'] == 'rejected' and v['reason'] == reason, v
+
+
+def test_direct_run_refuses_a_time_limit_it_does_not_apply(tmp_path):
+    import json
+    d = _bounty_copy(tmp_path, open(os.path.join(PRACTICE, 'Bounty.lean'), 'rb').read())
+    meta = json.loads(open(os.path.join(d, 'bounty.json')).read())
+    meta.setdefault('rules', {})['time_limit_s'] = 60
+    open(os.path.join(d, 'bounty.json'), 'w').write(json.dumps(meta))
+    arch = tmp_path / 'solution.tar.gz'
+    arch.write_bytes(_tar([('Solution.lean', b'theorem x : True := trivial')]))
+    v = check.check(d, str(arch))
+    assert v['result'] == 'error' and 'time_limit_s is 60' in v['reason'], v

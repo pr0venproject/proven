@@ -469,10 +469,18 @@ def cmd_get(args, api: Api, out):
         with open(path, "rb") as f:
             if f.read() != data:
                 raise QedError(f"{path} exists and differs; use --force to overwrite")
-    tmp = f"{path}.part"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)                              # the old file is replaced in one step, never half-written
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".qed-get-", suffix=".part")
+    try:                                               # a temp file of our own: nothing else nearby is touched
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)                          # the old file is replaced in one step, never half-written
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
     print(f"saved {path} ({len(data)} bytes, sha256 {sha})", file=out)
     if expected:
         print("matches the bounty's statement_sha256", file=out)

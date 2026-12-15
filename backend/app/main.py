@@ -649,7 +649,11 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
             return []
         bid = bounty_or_404(bounty_id).id if bounty_id is not None else None
         out = []
-        for line in reversed(p.read_text(encoding="utf-8").splitlines()):
+        data = p.read_text(encoding="utf-8")
+        lines = data.split("\n")                         # LF only: U+2028 inside a string is not a line break
+        if not data.endswith("\n"):
+            lines = lines[:-1]                            # the agent may be writing the last line right now
+        for line in reversed(lines):
             if not line.strip():
                 continue
             e = json.loads(line)

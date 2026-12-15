@@ -59,7 +59,7 @@ def extract_fenced(text: str) -> str | None:
 def sanitize(code: str) -> tuple[str, list[str]]:
     """Drop Mathlib-style headers the model writes out of habit; we always add `import Bounty`."""
     notes, out = [], []
-    for line in code.splitlines():
+    for line in code.split("\n"):                       # LF only, as Lean counts lines
         s = line.strip()
         if s.startswith("import "):
             if s != "import Bounty":
@@ -156,7 +156,7 @@ LOC_RE = re.compile(r"Solution\.lean:(\d+):(\d+): error(?:\([^)]*\))?: (.*)")
 
 def _token_at(code: str, line: int, col: int) -> str:
     try:
-        text = code.splitlines()[line - 1]
+        text = code.split("\n")[line - 1].rstrip("\r")
     except IndexError:
         return ""
     col = min(col, len(text))

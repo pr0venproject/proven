@@ -410,3 +410,12 @@ def test_check_refuses_another_bountys_folder_or_verdict(proof_dir, tmp_path, mo
                   b"open(sys.argv[sys.argv.index('--json') + 1], 'w'))\n")
     c, out, err = run(["check", "QED-004", str(proof_dir), "--checker", str(p)])
     assert c == 1 and "answered for QED-000, not QED-004" in err and "ACCEPTED" not in out
+
+
+def test_get_leaves_a_neighbouring_part_file_alone(api, tmp_path):
+    (tmp_path / "Bounty.lean.part").write_bytes(b"someone else's file")
+    code, out, err = run(["get", "QED-004", "-o", str(tmp_path / "Bounty.lean")])
+    assert code == 0, err
+    assert (tmp_path / "Bounty.lean").read_text() == fake_api.SOURCE
+    assert (tmp_path / "Bounty.lean.part").read_bytes() == b"someone else's file"
+    assert not list(tmp_path.glob(".qed-get-*"))
