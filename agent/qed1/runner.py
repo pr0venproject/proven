@@ -165,6 +165,8 @@ class Agent:
         m = b["meta"]
         if m.get("practice"):
             return False, "practice bounty (only on request)"
+        if m.get("test") is True:
+            return False, "test bounty (not played)"
         if m.get("level") not in self.cfg.levels:
             return False, f"level {m.get('level')} is not played by QED-1"
         if not b["statement_ok"]:

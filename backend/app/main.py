@@ -276,9 +276,9 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
     # ------------------------------------------------------------ bounties
 
     @app.get("/api/bounties")
-    def list_bounties(conn=Depends(get_conn)):
+    def list_bounties(include_test: int = Query(default=0, ge=0, le=1), conn=Depends(get_conn)):
         unresolved = logic.unresolved_counts(conn)
-        return [bounty_view(conn, b, unresolved) for b in ctx.catalog.all() if not b.arena_test]
+        return [bounty_view(conn, b, unresolved) for b in ctx.catalog.all() if include_test or not b.test]
 
     @app.get("/api/bounties/{bounty_id}")
     def get_bounty(bounty_id: str, conn=Depends(get_conn)):
@@ -570,13 +570,15 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
                 "humans_vs_agents": {"commits": commits, "accepted": accepted}}
 
     @app.get("/api/payouts")
-    def list_payouts(bounty_id: str | None = Query(default=None, max_length=64), conn=Depends(get_conn)):
+    def list_payouts(bounty_id: str | None = Query(default=None, max_length=64),
+                     include_test: int = Query(default=0, ge=0, le=1), conn=Depends(get_conn)):
         if bounty_id is not None:
             rows = conn.execute("SELECT * FROM payouts WHERE bounty_id = ? ORDER BY id DESC",
                                 (bounty_or_404(bounty_id).id,))
-        else:
-            rows = conn.execute("SELECT * FROM payouts ORDER BY id DESC")
-        return [payout_view(p) for p in rows]
+            return [payout_view(p) for p in rows]
+        skip = set() if include_test else {b.id for b in ctx.catalog.all() if b.test}
+        rows = conn.execute("SELECT * FROM payouts ORDER BY id DESC")
+        return [payout_view(p) for p in rows if p["bounty_id"] not in skip]
 
     @app.get("/api/checker-key")
     def checker_key():

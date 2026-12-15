@@ -386,3 +386,14 @@ def test_hidden_test_round_is_never_played(env):
     a = Agent(env, model=Stub([]))
     b = next(x for x in a.catalog() if x["id"] == "QED-001")
     assert a.eligible(b, time.time()) == (False, "test round (not played)")
+
+
+def test_hidden_paid_test_bounty_is_never_played(env):
+    open_bounty(env, "001-fixture", hours_ago=24)              # open long ago: past the head start
+    p = env.bounties_dir / "001-fixture" / "bounty.json"
+    j = json.loads(p.read_text())
+    j["test"] = True
+    p.write_text(json.dumps(j))
+    a = Agent(env, model=Stub([]))
+    b = next(x for x in a.catalog() if x["id"] == "QED-001")
+    assert a.eligible(b, time.time()) == (False, "test bounty (not played)")

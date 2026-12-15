@@ -29,6 +29,7 @@ SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}", re.ASCII)
 # on every server, the pre-launch one included; the statement is served only once the round has opened.
 # "arena-draft" is an Arena task whose schedule is not confirmed yet: treated like an unpublished statement.
 ARENA_STATUS = "arena"
+TEST_REWARD_CAP_SOL = Decimal("0.01")      # a hidden test bounty only ever moves a tiny amount
 UNPUBLISHED_STATUSES = {"awaiting-measurement", "review", "arena-draft"}
 CLOSED_CATALOG_STATUSES = {"closed", "retired", "withdrawn", "draft"} | UNPUBLISHED_STATUSES
 
@@ -77,9 +78,15 @@ class Bounty:
         return self.arena_round is not None
 
     @property
+    def test(self) -> bool:
+        """A hidden test task: a test round, or a paid test bounty with a tiny reward (to try the payout path).
+        Real commits, open by its id, kept out of every public list."""
+        return self.arena_test or self.meta.get("test") is True
+
+    @property
     def hidden(self) -> bool:
-        """Kept out of public lists, the feed, the stats and the leaderboard (practice and test rounds)."""
-        return self.practice or self.arena_test
+        """Kept out of public lists, the feed, the stats and the leaderboard (practice and test tasks)."""
+        return self.practice or self.test
 
     def arena_phase(self, now: float) -> str | None:
         """upcoming → live → finished; None for a bounty that is not an Arena task."""
@@ -177,6 +184,11 @@ class Catalog:
                         raise ValueError("an Arena round must close after it opens")
                     if meta.get("reward_sol") or meta.get("practice"):
                         raise ValueError("an Arena task has no SOL reward and is not a practice bounty")
+                elif meta.get("test") is True:
+                    if meta.get("practice"):
+                        raise ValueError("a test bounty is not a practice bounty")
+                    if Decimal(str(meta.get("reward_sol") or 0)) > TEST_REWARD_CAP_SOL:
+                        raise ValueError(f"a hidden test bounty pays at most {TEST_REWARD_CAP_SOL} SOL")
                 ok = hashlib.sha256(raw).hexdigest() == meta.get("statement_sha256")
                 if not ok:
                     log.warning("%s: Bounty.lean does not match statement_sha256", bid)
