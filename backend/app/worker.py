@@ -35,6 +35,12 @@ class CheckerError(Exception):
     """The checker itself failed (crash, garbage output) — not a verdict on the proof."""
 
 
+class CheckerTimeout(CheckerError):
+    """The checker ran past the server's outer limit. The checker bounds its own steps well below it, so this
+    means something on our side hung: no verdict, and no automatic retry (a retry could hold the queue for
+    another hour); an admin retries it or records a decision."""
+
+
 def _server_verdict(b: Bounty, sha: str, reason: str, seconds) -> dict:
     return {"bounty": b.id, "archive_sha256": sha, "result": "rejected", "reason": reason,
             "axioms": None, "lean": b.meta.get("lean"), "seconds": seconds, "source": "server"}
@@ -43,7 +49,16 @@ def _server_verdict(b: Bounty, sha: str, reason: str, seconds) -> dict:
 def run_checker(ctx: Ctx, b: Bounty, archive: Path, expected_sha: str) -> dict:
     """Run check.py on a stored archive. Returns the checker's verdict dict."""
     s = ctx.settings
-    timeout = s.check_timeout_s or (b.time_limit_s + 900)
+    timeout = s.check_timeout_s or (b.time_limit_s + 1800)   # the checker itself stops by limit + 900 s
+    try:
+        return _run_checker(ctx, b, archive, expected_sha, timeout)
+    except (OSError, subprocess.SubprocessError) as e:      # could not even start or read it: our side
+        log.exception("could not run the checker")
+        raise CheckerError(f"could not run the checker: {e!r}"[:500])
+
+
+def _run_checker(ctx: Ctx, b: Bounty, archive: Path, expected_sha: str, timeout: float) -> dict:
+    s = ctx.settings
     with tempfile.TemporaryDirectory(prefix="qed-job-") as tmp:
         out = Path(tmp) / "verdict.json"
         cmd = [sys.executable, "-I", "-X", "utf8", str(s.checker), str(b.dir), str(archive), "--json", str(out)]
@@ -62,8 +77,7 @@ def run_checker(ctx: Ctx, b: Bounty, archive: Path, expected_sha: str) -> dict:
             except ProcessLookupError:
                 pass
             proc.communicate()
-            return _server_verdict(b, expected_sha, f"checker wall-clock timeout ({timeout}s)",
-                                   round(time.monotonic() - t0, 1))
+            raise CheckerTimeout(f"checker wall-clock timeout ({timeout}s) after {round(time.monotonic() - t0)}s")
         if proc.returncode == 3:                          # the checker could not check (e.g. the statement did not build)
             try:
                 why = json.loads(out.read_text(encoding="utf-8")).get("reason")
@@ -152,13 +166,19 @@ def process_next(ctx: Ctx) -> bool:
                 raise CheckerError("bounty is no longer in the catalog")
             if not ARCHIVE_NAME_RE.fullmatch(name):
                 raise CheckerError("bad stored archive name")
-            verdict = run_checker(ctx, b, ctx.settings.archives_dir / name, commit["archive_sha256"])
+            try:
+                verdict = run_checker(ctx, b, ctx.settings.archives_dir / name, commit["archive_sha256"])
+            except CheckerError:
+                raise
+            except Exception as e:                       # any other failure while running it: still not a verdict
+                log.exception("job %s: unexpected error while running the checker", job["id"])
+                raise CheckerError(f"unexpected error while running the checker: {e!r}"[:500])
         except CheckerError as e:
             # A failure of the checker is not a verdict on the proof: nothing is signed. After a few quick retries
             # the check is parked as 'stalled' (it keeps its place, the race waits for it) and retried later.
             log.warning("job %s: %s (attempt %s)", job["id"], e, job["attempts"])
             now = ctx.clock()
-            stall = b is None or job["attempts"] >= ctx.settings.check_max_attempts
+            stall = b is None or isinstance(e, CheckerTimeout) or job["attempts"] >= ctx.settings.check_max_attempts
             state = "stalled" if stall else "queued"
             with db.tx(conn):
                 conn.execute("UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?",
@@ -167,8 +187,9 @@ def process_next(ctx: Ctx) -> bool:
                 if stall:
                     db.log_event(conn, now, "check-stalled", commit["bounty_id"], commit["id"], str(e)[:300])
             if stall:
-                log.error("commit %s (%s): check stalled, retry in %ss: %s", commit["id"], commit["bounty_id"],
-                          int(ctx.settings.stall_retry_s), e)
+                log.error("commit %s (%s): check stalled, %s: %s", commit["id"], commit["bounty_id"],
+                          "waits for an admin" if isinstance(e, CheckerTimeout)
+                          else f"retry in {int(ctx.settings.stall_retry_s)}s", e)
             return True
         _record(conn, ctx, job, commit, b, verdict)
         return True
@@ -197,7 +218,8 @@ def retry_stalled(ctx: Ctx, force_commit_id: int | None = None) -> int:
         now = ctx.clock()
         with db.tx(conn):
             if force_commit_id is None:
-                rows = conn.execute("SELECT id, commit_id FROM jobs WHERE status = 'stalled' AND finished_at <= ?",
+                rows = conn.execute("SELECT id, commit_id FROM jobs WHERE status = 'stalled' AND finished_at <= ? "
+                                    "AND error NOT LIKE 'checker wall-clock timeout%'",   # those wait for an admin
                                     (now - ctx.settings.stall_retry_s,)).fetchall()
             else:
                 rows = conn.execute("SELECT id, commit_id FROM jobs WHERE status = 'stalled' AND commit_id = ?",

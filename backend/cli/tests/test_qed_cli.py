@@ -367,3 +367,20 @@ def test_check_real_checker_on_the_practice_proof():
     c, out, err = run(["check", "QED-000", os.path.join(repo, "practice", "Solution.lean")])
     assert c == 0, out + err
     assert "ACCEPTED" in out and "✓ leanchecker replay" in out
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the checker sandbox is Linux-only")
+@pytest.mark.parametrize("result,code", [("accepted", 0), ("rejected", 1), ("error", 3)])
+def test_check_json_stdout_is_one_json_object(tmp_path, monkeypatch, api, result, code):
+    _fake_lean(tmp_path, monkeypatch)
+    d = tmp_path / "p"
+    d.mkdir()
+    (d / "Solution.lean").write_bytes(b"import Bounty\ntheorem Solution.target : Bounty.Target := by\n  sorry\n")
+    chk = _verdict_checker(tmp_path, result, None if result == "accepted" else "why")
+    c, out, err = run(["check", "QED-004", str(d), "--checker", chk, "--json"])
+    assert c == code, err
+    v = json.loads(out)                                   # the whole stdout, nothing stripped
+    assert v["result"] == result
+    assert "warning:" in err and "checking 1 file(s)" in err   # diagnostics went to stderr
+    c, out, err = run(["check", "QED-004", str(d), "--checker", chk])
+    assert "checking 1 file(s)" in out and "warning:" in out     # the normal mode still prints its steps

@@ -146,3 +146,14 @@ def test_changed_statement_file_is_an_error_not_a_rejection(tmp_path):
     arch.write_bytes(_tar([('Solution.lean', b'theorem x : True := trivial')]))
     v = check.check(d, str(arch))
     assert v['result'] == 'error' and 'statement hash mismatch' in v['reason'], v
+
+
+@pytest.mark.skipif(not os.path.exists(os.path.join(LEAN_HOME, 'bin', 'lean')), reason='Lean 4.34.0 not installed')
+@pytest.mark.parametrize('limit,reason', [('TIME_LIMIT', 'time limit'), ('REPLAY_LIMIT', 'time limit (kernel replay)')])
+def test_running_out_of_the_proofs_own_time_is_still_a_rejection(tmp_path, monkeypatch, limit, reason):
+    """Only the server's outer timeout became a stall; the checker's own limits stay a normal verdict on the proof."""
+    monkeypatch.setattr(check, limit, 0)
+    arch = tmp_path / 'solution.tar.gz'
+    arch.write_bytes(_tar([('Solution.lean', open(SOLUTION, 'rb').read())]))
+    v = check.check(PRACTICE, str(arch))
+    assert v['result'] == 'rejected' and v['reason'] == reason, v

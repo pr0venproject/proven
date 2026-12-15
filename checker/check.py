@@ -122,6 +122,7 @@ def first_forbidden(src):
 
 NAME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_]*(/[A-Za-z][A-Za-z0-9_]*)*\.lean$')
 MAX_FILES, MAX_BYTES, TIME_LIMIT = 50, 2_000_000, 3600
+REPLAY_LIMIT = 600              # leanchecker, all modules together
 # resident memory of the whole check; a server sets it below its own cap with QED_CHECK_MEM_MB
 MEM_LIMIT = int(os.environ.get('QED_CHECK_MEM_MB') or 8192) * 1024**2
 # Address space is only a backstop: every Lean worker thread reserves a 1 GiB region it mostly never
@@ -340,9 +341,15 @@ def check(bounty_dir, archive_path):
         if bad:
             raise Reject('uses axioms outside the allowed set: ' + ', '.join(bad))
 
-        # 7. kernel replay
+        # 7. kernel replay: one shared budget for all modules, so the whole check has a fixed upper bound
+        #    (build TIME_LIMIT + check file 300 s + replay REPLAY_LIMIT) and the server's outer timeout
+        #    is only ever reached when something on our side hangs
+        replay_end = time.time() + REPLAY_LIMIT
         for m in order:
-            r = sandboxed([LEANCHECKER, m], work, env, 600)
+            left = int(replay_end - time.time())
+            if left <= 0:
+                raise Reject('time limit (kernel replay)')
+            r = sandboxed([LEANCHECKER, m], work, env, left)
             if r.returncode:
                 raise Reject(f'leanchecker rejected {m}: ' + (r.stdout + r.stderr).strip()[:300])
 

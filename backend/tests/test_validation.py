@@ -174,15 +174,64 @@ def _fake_checker(tmp_path, body: str):
     return p
 
 
-def test_checker_timeout_is_rejected(make_harness, tmp_path):
-    chk = _fake_checker(tmp_path, "import time; time.sleep(30)\n")
+def test_outer_timeout_is_a_stall_that_waits_for_an_admin(make_harness, tmp_path):
+    """The checker bounds its own steps; hitting the server's outer limit means our side hung: no verdict,
+    no automatic retry (it could hold the queue for an hour each time), the commit keeps its place."""
+    slow = tmp_path / "slow"
+    slow.write_text("1")
+    chk = _fake_checker(tmp_path, f"""
+        import hashlib, json, os, sys, time
+        if os.path.exists({str(slow)!r}):
+            time.sleep(30)
+        raw = open(sys.argv[2], 'rb').read()
+        json.dump({{"bounty": None, "archive_sha256": hashlib.sha256(raw).hexdigest(), "result": "accepted",
+                   "reason": None, "axioms": [], "seconds": 0.1}}, open(sys.argv[sys.argv.index('--json') + 1], 'w'))
+    """)
     qed = make_harness(checker=chk, check_timeout_s=1)
     data = qed.archive("-- whatever\n")
     r = qed.commit(data)
     qed.reveal(r["id"], data)
-    qed.work()
+    assert qed.work()["processed"] == 1                   # one try, straight to stalled
     c = qed.get_commit(r["id"])
-    assert c["state"] == "rejected" and "timeout" in c["verdict"]["reason"]
+    assert c["state"] == "stalled" and c["verdict"] is None
+    assert qed.c.get(f"/api/verdicts?commit_id={r['id']}").json() == []
+    qed.clock.advance(seconds=3600)
+    assert qed.work()["retried_stalled"] == 0             # not retried by itself
+    slow.unlink()
+    assert qed.c.post(f"/api/admin/retry-check/{r['id']}", headers=qed.admin).status_code == 200
+    qed.work()
+    assert qed.get_commit(r["id"])["state"] == "accepted"
+    assert len(qed.c.get(f"/api/verdicts?commit_id={r['id']}").json()) == 1
+
+
+def test_checker_that_cannot_start_is_retried_not_stuck(make_harness, tmp_path, monkeypatch):
+    import subprocess
+    from app import worker
+    qed = make_harness(checker=_accepting_checker(tmp_path))
+    a, b = qed.archive("-- a\n"), qed.archive("-- b\n")
+    r1 = qed.commit(a)
+    qed.reveal(r1["id"], a)
+    real = subprocess.Popen
+    fails = {"n": 1}
+
+    def flaky(*args, **kw):
+        if fails["n"] > 0:
+            fails["n"] -= 1
+            raise OSError(12, "Cannot allocate memory")
+        return real(*args, **kw)
+    monkeypatch.setattr(worker.subprocess, "Popen", flaky)
+    assert worker.process_next(qed.ctx) is True           # the failure is handled, not raised
+    c = qed.get_commit(r1["id"])
+    assert c["state"] == "queued" and c["verdict"] is None    # back in the queue, not stuck in 'checking'
+    qed.work()                                            # recovered without restarting anything
+    assert qed.get_commit(r1["id"])["state"] == "accepted"
+    assert len(qed.c.get(f"/api/verdicts?commit_id={r1['id']}").json()) == 1
+    fails["n"] = 3                                        # three failures in a row: parked, nothing signed
+    r2 = qed.commit(b, bounty="QED-005")
+    qed.reveal(r2["id"], b)
+    qed.work()
+    assert qed.get_commit(r2["id"])["state"] == "stalled"
+    assert qed.c.get(f"/api/verdicts?commit_id={r2['id']}").json() == []
 
 
 def _flaky_checker(tmp_path, ok_flag):
@@ -358,6 +407,27 @@ def test_feed_stats_and_verdicts_share_one_rule(make_harness, tmp_path):
     conn.close()
     st = qed.c.get("/api/stats").json()
     assert (st["commits"], st["accepted"], st["provers"]) == (0, 0, 0)   # every count moves together
+    assert qed.c.get("/api/feed").json() == [] and qed.c.get("/api/verdicts?limit=1").json() == []
+    assert len(qed.c.get(f"/api/verdicts?commit_id={r1['id']}").json()) == 1   # history stays reachable
+    assert len(qed.c.get("/api/verdicts?bounty_id=QED-004").json()) == 1
+
+
+def test_superseded_verdict_does_not_push_out_a_current_one(make_harness, tmp_path):
+    from app import db
+    qed = make_harness(checker=_accepting_checker(tmp_path))
+    old, new = qed.archive("-- current\n"), qed.archive("-- replaced later\n")
+    r1, r2 = qed.commit(old), qed.commit(new)
+    qed.reveal(r1["id"], old)
+    qed.work()
+    qed.clock.advance(seconds=5)
+    qed.reveal(r2["id"], new)                             # checked later, so its verdict is the newest
+    qed.work()
+    conn = qed.ctx.connect()
+    with db.tx(conn):
+        conn.execute("UPDATE commits SET state = 'superseded' WHERE id = ?", (r2["id"],))
+    conn.close()
+    assert [v["commit_id"] for v in qed.c.get("/api/verdicts?limit=1").json()] == [r1["id"]]
+    assert [f["commit_id"] for f in qed.c.get("/api/feed?limit=1").json()] == [r1["id"]]
 
 
 def test_old_database_gets_the_hidden_column(tmp_path, monkeypatch, env, clock):

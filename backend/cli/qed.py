@@ -510,13 +510,14 @@ def cmd_check(args, api: Api, out):
     if not os.path.isfile(os.path.join(lean_home, "bin", "lean")):
         raise QedError(f"Lean not found in {lean_home}: install Lean 4.34.0 and set LEAN_HOME (see the README)")
 
+    diag = getattr(args, "_err", None) or sys.stderr if args.json else out   # --json: stdout is the verdict alone
     notes: list[str] = []
     files = collect_files(args.inputs or ["."], notes)
     data = pack_bytes(files)
     for n in notes:
-        print(f"note: {n}", file=out)
+        print(f"note: {n}", file=diag)
     for w in lint(files):
-        print(f"warning: {w}", file=out)
+        print(f"warning: {w}", file=diag)
 
     with tempfile.TemporaryDirectory(prefix="qed-check-") as tmp:
         bdir = args.bounty_dir or _local_bounty_dir(bid)
@@ -537,7 +538,7 @@ def cmd_check(args, api: Api, out):
         with open(arch, "wb") as f:
             f.write(data)
         verdict_path = os.path.join(tmp, "verdict.json")
-        print(f"checking {len(files)} file(s) against {bid} ({source} statement) with {os.path.relpath(checker)}", file=out)
+        print(f"checking {len(files)} file(s) against {bid} ({source} statement) with {os.path.relpath(checker)}", file=diag)
         env = dict(os.environ, LEAN_HOME=lean_home)
         try:
             proc = subprocess.run([sys.executable, checker, bdir, arch, "--json", verdict_path],
@@ -754,6 +755,7 @@ def main(argv=None, *, transport=None, out=None, err=None) -> int:
     try:
         api = None if getattr(args, "offline", False) else \
             Api(getattr(args, "api", None), transport=transport)
+        args._err = err
         return args.func(args, api, out)
     except QedError as e:
         print(f"error: {e}", file=err)

@@ -516,8 +516,9 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
         if commit_id is not None:
             where.append("commit_id = ?")
             args.append(commit_id)
-        if bounty_id is None and commit_id is None:      # the general list: public bounties only, filtered before LIMIT
-            where.append("commit_id IN (SELECT id FROM commits WHERE hidden = 0)")
+        if bounty_id is None and commit_id is None:      # the general list: the feed's rule (public, not superseded),
+            where.append("commit_id IN (SELECT id FROM commits WHERE hidden = 0 AND state != 'superseded')")  # before LIMIT
+        # with bounty_id or commit_id: the full history of that bounty or commit, superseded and test ones included
         q = "SELECT * FROM verdicts" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT ?"
         return [verdict_view(v) for v in conn.execute(q, (*args, limit))]
 
