@@ -1,0 +1,12 @@
+{
+  "bounty": "QED-000",
+  "archive_sha256": "44afca77ccab69ea9604ac94023c4bb8063797cb7e7d7b57ed2d429be75d66bf",
+  "result": "accepted",
+  "reason": null,
+  "axioms": [
+    "propext",
+    "Quot.sound"
+  ],
+  "lean": "4.34.0",
+  "seconds": 1.5
+}

@@ -1,0 +1,11 @@
+__pycache__/
+.pytest_cache/
+*.pyc
+*.olean
+*.ilean
+.env
+backend/data/
+agent/data/
+*.sqlite3
+*.sqlite3.gz
+.DS_Store

@@ -1,0 +1,9 @@
+{
+  "bounty": "QED-000",
+  "archive_sha256": "092e9cd4f71fa12435ae9c7a2184a20af8bb71bf2a3b52d3e61c391d176024d7",
+  "result": "rejected",
+  "reason": "build failed in Solution.lean: Solution.lean:7:2: error: omega could not prove the goal: | a possible counterexample may satisfy the constraints |   d \u2265 0 |   c \u2265 0 |   b \u2265 0 |   a \u2265 0",
+  "axioms": null,
+  "lean": "4.34.0",
+  "seconds": 0.6
+}

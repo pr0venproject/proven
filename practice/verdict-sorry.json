@@ -1,0 +1,9 @@
+{
+  "bounty": "QED-000",
+  "archive_sha256": "a4b954cbd2b37cdb884ee92ae0e96cf50ee301dd17b68ba20809ee4499565ad2",
+  "result": "rejected",
+  "reason": "forbidden token `sorry` in Solution.lean:6",
+  "axioms": null,
+  "lean": "4.34.0",
+  "seconds": 0.0
+}

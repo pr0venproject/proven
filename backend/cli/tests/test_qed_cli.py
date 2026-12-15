@@ -1,0 +1,291 @@
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import sys
+import tarfile
+import time
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BACKEND = os.path.dirname(os.path.dirname(HERE))
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+qed = _load("qed_cli_under_test", os.path.join(BACKEND, "cli", "qed.py"))
+fake_api = _load("fake_qed_api", os.path.join(HERE, "fake_qed_api.py"))
+sys.path.insert(0, BACKEND)
+from qed_solana.memo import b58encode  # noqa: E402
+from qed_solana.memo import build_memo as solana_build_memo  # noqa: E402
+
+PROOF = ("import Bounty\nimport Lemmas.A\n\nnamespace Solution\n"
+         "theorem target : Bounty.Target := by decide\nend Solution\n")
+
+
+def run(argv, **kw):
+    out, err = io.StringIO(), io.StringIO()
+    code = qed.main(argv, out=out, err=err, **kw)
+    return code, out.getvalue(), err.getvalue()
+
+
+def payee():
+    return b58encode(os.urandom(32))
+
+
+@pytest.fixture
+def proof_dir(tmp_path):
+    d = tmp_path / "proof"
+    (d / "Lemmas").mkdir(parents=True)
+    (d / ".lake").mkdir()
+    (d / "Solution.lean").write_text(PROOF)
+    (d / "Lemmas" / "A.lean").write_text("theorem a : True := trivial\n")
+    (d / "Bounty.lean").write_text("namespace Bounty\nend Bounty\n")  # from `qed get`: skipped
+    (d / "lakefile.lean").write_text("import Lake\n")
+    (d / ".lake" / "Junk.lean").write_text("junk")
+    (d / "README.md").write_text("notes")
+    return d
+
+
+@pytest.fixture
+def api(monkeypatch):
+    srv = fake_api.FakeQedApi()
+    base = srv.start()
+    monkeypatch.setenv("QED_API", base)
+    yield srv
+    srv.stop()
+
+
+# ------------------------------------------------------------------ pack
+
+def test_pack_is_deterministic(proof_dir, tmp_path):
+    a = qed.pack_bytes(qed.collect_files([str(proof_dir)]))
+    now = time.time()
+    for p in proof_dir.rglob("*.lean"):
+        os.utime(p, (now + 1000, now + 1000))
+        os.chmod(p, 0o600)
+    b = qed.pack_bytes(qed.collect_files([str(proof_dir)]))
+    assert a == b
+    assert a[:2] == b"\x1f\x8b" and a[3] == 0 and a[4:8] == b"\0\0\0\0"  # no name, mtime 0
+    with tarfile.open(fileobj=io.BytesIO(a), mode="r:gz") as tar:
+        members = tar.getmembers()
+        assert [m.name for m in members] == ["Lemmas/A.lean", "Solution.lean"]
+        for m in members:
+            assert m.isfile() and m.mtime == 0 and m.uid == 0 and m.gid == 0
+            assert m.uname == "" and m.gname == "" and m.mode == 0o644
+            assert qed.NAME_RE.match(m.name)
+        assert tar.extractfile("Solution.lean").read().decode() == PROOF
+
+
+def test_pack_order_independent(tmp_path):
+    (tmp_path / "Solution.lean").write_text(PROOF)
+    (tmp_path / "Helper.lean").write_text("def x := 1\n")
+    s, h = str(tmp_path / "Solution.lean"), str(tmp_path / "Helper.lean")
+    assert qed.pack_bytes(qed.collect_files([s, h])) == qed.pack_bytes(qed.collect_files([h, s]))
+    assert gzip.decompress(qed.pack_bytes(qed.collect_files([s]))).count(b"Solution.lean") == 1
+
+
+def test_pack_command(proof_dir, tmp_path):
+    out_path = tmp_path / "solution.tar.gz"
+    code, out, _ = run(["pack", str(proof_dir), "-o", str(out_path)])
+    assert code == 0
+    data = out_path.read_bytes()
+    assert hashlib.sha256(data).hexdigest() in out
+    assert "skipped Bounty.lean" in out and "skipped lakefile.lean" in out
+    assert "Junk" not in out and "README" not in out
+
+
+def test_pack_lint_warns_on_sorry(tmp_path):
+    (tmp_path / "Solution.lean").write_text("theorem t : False := by\n  sorry\n")
+    code, out, _ = run(["pack", str(tmp_path / "Solution.lean"), "-o",
+                        str(tmp_path / "s.tar.gz")])
+    assert code == 0 and "Solution.lean:2: `sorry`" in out
+
+
+@pytest.mark.parametrize("setup,needle", [
+    (lambda d: (d / "Other.lean").write_text("x"), "Solution.lean missing"),
+    (lambda d: (d / "my-proof.lean").write_text("x"), "not allowed"),
+    (lambda d: (d / "Bounty.lean").write_text("x"), "reserved"),
+    (lambda d: (d / "notes.txt").write_text("x"), "only .lean"),
+    (lambda d: (d / "Solution.lean").write_bytes(b"\xff\xfe bad"), "UTF-8"),
+])
+def test_pack_rejects(tmp_path, setup, needle):
+    setup(tmp_path)
+    target = next(p for p in tmp_path.iterdir())
+    with pytest.raises(qed.QedError) as e:
+        qed.collect_files([str(target)])
+    assert needle in str(e.value)
+
+
+def test_pack_rejects_symlink_and_too_many(tmp_path):
+    (tmp_path / "Real.lean").write_text("x")
+    os.symlink(tmp_path / "Real.lean", tmp_path / "Solution.lean")
+    with pytest.raises(qed.QedError, match="symlink"):
+        qed.collect_files([str(tmp_path / "Solution.lean")])
+    big = tmp_path / "big"
+    big.mkdir()
+    (big / "Solution.lean").write_text("x")
+    for i in range(qed.MAX_FILES):
+        (big / f"M{i}.lean").write_text("x")
+    with pytest.raises(qed.QedError, match="too many"):
+        qed.collect_files([str(big)])
+
+
+# ------------------------------------------------------------------ memo
+
+def test_memo_matches_qed_solana(tmp_path):
+    for _ in range(50):
+        p, sha = payee(), hashlib.sha256(os.urandom(8)).hexdigest()
+        assert qed.build_memo("QED-004", p, sha) == solana_build_memo("QED-004", p, sha)
+        assert qed.is_valid_pubkey(p)
+
+
+def test_memo_command(tmp_path):
+    archive = tmp_path / "solution.tar.gz"
+    archive.write_bytes(qed.pack_bytes({"Solution.lean": PROOF.encode()}))
+    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    p = payee()
+    code, out, _ = run(["memo", "4", "--wallet", p, "--archive", str(archive)])
+    memo = f"qed:QED-004:{p}:{sha}"
+    assert code == 0
+    assert f"\n{memo}\n" in out
+    assert f"--with-memo '{memo}'" in out
+    assert "YOURSELF" in out and "pays them, not you" in out
+    code, out, _ = run(["memo", "QED-004", "--wallet", p, "--archive", str(archive), "-q"])
+    assert out == memo + "\n"
+
+
+def test_memo_validates(tmp_path):
+    archive = tmp_path / "solution.tar.gz"
+    archive.write_bytes(qed.pack_bytes({"Solution.lean": b"x"}))
+    code, _, err = run(["memo", "QED-004", "--wallet", "nope", "--archive", str(archive)])
+    assert code == 1 and "bad wallet" in err
+    code, _, err = run(["memo", "QED-04x", "--wallet", payee(), "--archive", str(archive)])
+    assert code == 1 and "bad bounty id" in err
+    (tmp_path / "plain.txt").write_text("hi")
+    code, _, err = run(["memo", "QED-004", "--wallet", payee(), "--archive",
+                        str(tmp_path / "plain.txt")])
+    assert code == 1 and "not a .tar.gz" in err
+
+
+def test_normalize_bounty_id():
+    assert qed.normalize_bounty_id("qed-004") == "QED-004"
+    assert qed.normalize_bounty_id("12") == "QED-012"
+    with pytest.raises(qed.QedError):
+        qed.normalize_bounty_id("QED-0004")
+
+
+# ------------------------------------------------------------------ HTTP against a fake API
+
+def test_bounties_and_show(api):
+    code, out, _ = run(["bounties"])
+    assert code == 0 and "QED-004" in out and "3 SOL" in out and "Example bounty" in out
+    code, out, _ = run(["bounties", "--json"])
+    assert json.loads(out)[0]["id"] == "QED-004"
+    code, out, _ = run(["show", "qed-004"])
+    assert code == 0 and "def Target" in out and "reveal_window_h: 2" in out
+
+
+def test_api_flag_position_and_unreachable(api, monkeypatch):
+    base = os.environ["QED_API"]
+    monkeypatch.setenv("QED_API", "http://127.0.0.1:9")
+    assert run(["bounties", "--api", base])[0] == 0
+    assert run(["--api", base, "bounties"])[0] == 0
+    code, _, err = run(["bounties"])
+    assert code == 1 and "cannot reach the QED API" in err
+
+
+def test_get_downloads_statement(api, tmp_path):
+    target = tmp_path / "Bounty.lean"
+    code, out, _ = run(["get", "QED-004", "-o", str(target)])
+    assert code == 0 and target.read_text() == fake_api.SOURCE
+    assert "matches the bounty's statement_sha256" in out
+    target.write_text("changed")
+    code, _, err = run(["get", "QED-004", "-o", str(target)])
+    assert code == 1 and "--force" in err
+    assert run(["get", "QED-004", "-o", str(target), "--force"])[0] == 0
+    code, _, err = run(["get", "QED-999", "-o", str(tmp_path / "x.lean")])
+    assert code == 1 and "HTTP 404" in err
+
+
+def test_commit_reveal_status_flow(api, tmp_path):
+    archive = tmp_path / "solution.tar.gz"
+    archive.write_bytes(qed.pack_bytes({"Solution.lean": PROOF.encode()}))
+    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    p, sig = payee(), b58encode(os.urandom(64))
+
+    code, out, err = run(["commit", "QED-004", "--wallet", p, "--archive", str(archive),
+                          "--tx", sig, "--agent-name", "prover-7", "--agent-model", "m-1"])
+    assert code == 0, err
+    body = json.loads(api.requests[-1]["body"])
+    assert body == {"bounty_id": "QED-004", "payee": p, "archive_sha256": sha,
+                    "tx_signature": sig, "agent": {"name": "prover-7", "model": "m-1"}}
+    assert api.requests[-1]["headers"]["Content-Type"] == "application/json"
+    assert "next: qed reveal 1" in out and "warning" not in out
+
+    code, out, err = run(["reveal", "1", str(archive)])
+    assert code == 0, err
+    req = api.requests[-1]
+    assert req["path"] == "/api/commits/1/reveal"
+    assert req["headers"]["Content-Type"].startswith("multipart/form-data; boundary=")
+    assert api.commits[1]["status"] == "revealed"
+    assert api.commits[1]["archive_filename"] == "solution.tar.gz"
+
+    code, out, _ = run(["status", "1"])
+    assert code == 0 and "status: revealed" in out
+    code, out, _ = run(["status", "1", "--json"])
+    assert json.loads(out)["archive_sha256"] == sha
+
+
+def test_commit_without_agent_and_validation(api, tmp_path):
+    archive = tmp_path / "s.tar.gz"
+    archive.write_bytes(qed.pack_bytes({"Solution.lean": b"x"}))
+    p, sig = payee(), b58encode(os.urandom(64))
+    assert run(["commit", "QED-004", "--wallet", p, "--archive", str(archive), "--tx", sig])[0] == 0
+    assert "agent" not in json.loads(api.requests[-1]["body"])
+    n = len(api.requests)
+    code, _, err = run(["commit", "QED-004", "--wallet", p, "--archive", str(archive),
+                        "--tx", "short"])
+    assert code == 1 and "bad --tx" in err and len(api.requests) == n  # nothing sent
+
+
+def test_commit_not_finalized_hint(api, tmp_path):
+    archive = tmp_path / "s.tar.gz"
+    archive.write_bytes(qed.pack_bytes({"Solution.lean": b"x"}))
+    api.fail_commit = (422, "commit transaction not verified: tx_not_found: no transaction")
+    code, _, err = run(["commit", "QED-004", "--wallet", payee(), "--archive", str(archive),
+                        "--tx", b58encode(os.urandom(64))])
+    assert code == 1 and "HTTP 422" in err and "wait and run the same command again" in err
+
+
+def test_reveal_wrong_archive_shows_api_detail(api, tmp_path):
+    good, bad = tmp_path / "good.tar.gz", tmp_path / "bad.tar.gz"
+    good.write_bytes(qed.pack_bytes({"Solution.lean": b"good"}))
+    bad.write_bytes(qed.pack_bytes({"Solution.lean": b"bad"}))
+    run(["commit", "QED-004", "--wallet", payee(), "--archive", str(good),
+         "--tx", b58encode(os.urandom(64))])
+    code, _, err = run(["reveal", "1", str(bad)])
+    assert code == 1 and "HTTP 400" in err and "does not match" in err
+
+
+def test_injected_transport():
+    calls = []
+
+    def transport(method, url, headers, body, timeout):
+        calls.append((method, url, headers, body))
+        return 200, {}, json.dumps({"id": 9, "status": "verified"}).encode()
+
+    code, out, _ = run(["status", "9", "--api", "https://qed.example.test/"],
+                       transport=transport)
+    assert code == 0 and "status: verified" in out
+    assert calls[0][:2] == ("GET", "https://qed.example.test/api/commits/9")
+    assert calls[0][2]["User-Agent"].startswith("qed-cli/")

@@ -1,0 +1,63 @@
+{
+  "id": "QED-000",
+  "slug": "000-practice-transfer",
+  "title": "Practice: a transfer never creates money",
+  "level": "S",
+  "reward_sol": 0.0,
+  "summary": "Practice bounty — no reward, public solution. A transfer between two wallets never changes their total.",
+  "target": "practice",
+  "kind": "model-level",
+  "lean": "4.34.0",
+  "imports": [
+    "Init"
+  ],
+  "statement_sha256": "18652e71061922360cfeaad36f68ab4d4863226aec74e798fa3360e949739557",
+  "status": "practice",
+  "rules": {
+    "forbidden": [
+      "sorry",
+      "admit",
+      "axiom",
+      "native_decide",
+      "unsafe",
+      "implemented_by",
+      "extern",
+      "opaque",
+      "#eval",
+      "#exit",
+      "run_cmd",
+      "run_tac",
+      "run_elab",
+      "run_meta",
+      "elab",
+      "elab_rules",
+      "macro",
+      "macro_rules",
+      "syntax",
+      "declare_syntax_cat",
+      "binder_predicate",
+      "notation",
+      "infix",
+      "infixl",
+      "infixr",
+      "prefix",
+      "postfix",
+      "initialize",
+      "builtin_initialize",
+      "debug.",
+      "skipKernelTC",
+      "@[csimp",
+      "set_option trace"
+    ],
+    "forbidden_scope": "code — comments are ignored, strings count",
+    "allowed_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ],
+    "time_limit_s": 3600,
+    "reveal_window_h": 2,
+    "challenge_window_h": 0
+  },
+  "practice": true
+}

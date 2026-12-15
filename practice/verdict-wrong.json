@@ -1,0 +1,9 @@
+{
+  "bounty": "QED-000",
+  "archive_sha256": "593fda31002ee92f9fba019a5a25113334db8b937c7af7963e2c12c826e2253d",
+  "result": "rejected",
+  "reason": "Solution.target does not prove Bounty.Target: Check.lean:3:27: error: Type mismatch |   Solution.target | has type |   \u2200 (w : Bounty.Wallets), w.alice + w.bob = w.bob + w.alice",
+  "axioms": null,
+  "lean": "4.34.0",
+  "seconds": 0.8
+}

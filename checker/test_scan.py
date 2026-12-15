@@ -1,0 +1,85 @@
+"""Forbidden-token scan: comments are ignored the way Lean reads them, anything unclear is scanned whole.
+Every case here was compared with what Lean 4.34.0 itself treats as code."""
+import os, re, sys
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import check  # noqa: E402
+
+sys.path.insert(0, os.path.join(HERE, '..', 'backend', 'cli'))
+import qed as cli  # noqa: E402
+
+
+def hit(src):
+    h = check.first_forbidden(src)
+    return h and h[0]
+
+
+@pytest.mark.parametrize('src', [
+    '-- apply it to the prefix of the history\ntheorem t : True := trivial\n',
+    '/- we never use sorry or an axiom here -/\ntheorem t : True := trivial\n',
+    '/-- the notation in the statement -/\ntheorem t : True := trivial\n',
+    '/-! ## a macro-free proof -/\ntheorem t : True := trivial\n',
+    '/- outer /- inner: syntax, elab -/ still a comment: prefix -/\ntheorem t : True := trivial\n',
+    'theorem t : True := by\n  trivial -- no sorry needed\n',
+    'theorem t_prefix\' : True := trivial\n',          # an identifier that merely contains the word
+    'theorem axiomatic : True := trivial\n',
+])
+def test_comments_and_lookalikes_pass(src):
+    assert check.first_forbidden(src) is None
+
+
+@pytest.mark.parametrize('src,word', [
+    ('theorem t : False := by sorry\n', 'sorry'),
+    ('axiom a : False\n', 'axiom'),
+    ('notation "⊥⊥" => False\n', 'notation'),
+    ('def s := "sorry"\n', 'sorry'),                      # strings count as code
+    ('/-/- -/ macro "x" : term => `(1)\n', 'macro'),      # Lean: the 3-char opener, so one `-/` closes it
+    ('/- a /- b -/ c -/ elab "x" : term => default\n', 'elab'),
+    ('def s := "--" syntax "x" : term\n', 'syntax'),      # `--` inside a string is not a comment
+    ('def s := "\\"--" prefix:max "!!" => id\n', 'prefix'),
+    ('set_option trace.Meta true in\ntheorem t : True := trivial\n', 'set_option trace'),
+    ('@[ csimp] theorem t : True := trivial\n', '@[ csimp'),
+    ('set_option debug.skipKernelTC true\n', 'debug.'),
+    ('binder_predicate x " >> " y:term => `($x > $y)\n', 'binder_predicate'),
+])
+def test_code_is_caught(src, word):
+    assert hit(src) == word
+
+
+@pytest.mark.parametrize('src', [
+    'def S := {x : Int //-x < 0}\ndef s := "-/"\nnotation "q" => 1\n',             # `//` then `-x`
+    'theorem t : True \\/-(1:Int) = -1 := Or.inl trivial\ndef s := "-/" notation "q" => 1\n',
+    'def f : Id Int := do let x <--1; pure x notation "q" => 1\n',             # `<-` then `-1`
+    'def «a--b» := 1 notation "q" => 1\n',
+    'def s := s!"{1}" -- notation\n',
+    'def s := r"\\" -- notation\n',
+    "def c := '\"' -- notation \"\n",
+    'def s := "{" -- notation\n',
+])
+def test_unclear_files_are_scanned_whole(src):
+    assert check.code_only(src) is None
+    h = check.first_forbidden(src)
+    assert h and h[0] == 'notation' and h[2] is True
+
+
+def test_whole_scan_still_rejects_comment_words():
+    # the price of the safe fallback: in such a file a word in a comment counts
+    assert hit('def S := {x : Int //-x < 0} -- prefix\n') == 'prefix'
+
+
+def test_cli_copy_matches_the_checker():
+    assert cli.FORBIDDEN_WORDS == check.FORBIDDEN_WORDS
+    assert cli.FORBIDDEN == check.FORBIDDEN
+    assert cli.SYMBOL_TOKENS == check.SYMBOL_TOKENS
+    assert cli.EXOTIC.pattern == check.EXOTIC.pattern
+    for src in ['-- prefix\nx', '/-/- -/ sorry', 'def S := {x : Int //-x < 0}', 'a "--" b']:
+        assert cli.code_only(src) == check.code_only(src)
+
+
+def test_cli_lint_ignores_comments():
+    assert cli.lint({'Solution.lean': b'-- the prefix\ntheorem t : True := trivial\n'}) == []
+    w = cli.lint({'Solution.lean': b'theorem t : False := by\n  sorry\n'})
+    assert w and 'Solution.lean:2: `sorry`' in w[0]
