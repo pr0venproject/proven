@@ -52,3 +52,30 @@ def test_a_hidden_test_bounty_cannot_carry_a_real_reward(make_harness):
     _paid_test(reward=0.5)
     qed = make_harness()
     assert qed.c.get("/api/bounties/QED-099").status_code == 404     # the catalog refuses it
+
+
+def test_team_wallet_proposal_text():
+    from app.logic import _team_wallet_proposal
+    p = _team_wallet_proposal({"bounty_id": "QED-099", "commit_id": 3, "to": "56R2kJ2VsXM4gZYLiJzAdP7wCAgL7PU89K9LszkvaxHC",
+                               "lamports": 1000000, "sol": 0.001, "memo": "qed-payout:QED-099:3",
+                               "kind": "squads-transfer-proposal", "instructions_for_signers": ["Squads ..."]})
+    text = " ".join(p["instructions_for_signers"])
+    assert p["kind"] == "team-wallet-transfer" and "team wallet" in text
+    assert "Squads" not in text and "multisig" not in text
+    assert "qed-payout:QED-099:3" in text and "1000000 lamports" in text
+
+
+def test_team_wallet_server_writes_a_team_wallet_proposal(make_harness, monkeypatch):
+    """A server that pays from the team wallet (QED_PAYOUT_SQUADS=0) publishes team-wallet instructions."""
+    monkeypatch.setenv("QED_CHALLENGE_WINDOW_H", "0")
+    _paid_test()
+    qed = make_harness(payout_require_squads=False)
+    data = qed.archive(SOLUTION.read_text() + "\n-- team wallet\n")
+    c = qed.commit(data, bounty="QED-099")
+    qed.reveal(c["id"], data)
+    qed.work()
+    qed.tick()
+    p = qed.c.get("/api/payouts?bounty_id=QED-099").json()[0]["proposal"]
+    text = " ".join(p["instructions_for_signers"])
+    assert p["kind"] == "team-wallet-transfer" and "team wallet" in text and "multisig" not in text
+    assert f"qed-payout:QED-099:{c['id']}" in text

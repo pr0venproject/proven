@@ -189,7 +189,25 @@ def resolve_bounty(conn, b: Bounty, now: float) -> int | None:
     return None
 
 
-def ensure_proposal(conn, b: Bounty, now: float) -> dict | None:
+def _team_wallet_proposal(p: dict) -> dict:
+    """The same unsigned transfer, described for a server that pays from the team wallet (QED_PAYOUT_SQUADS=0)."""
+    p = dict(p, kind="team-wallet-transfer")
+    p.setdefault("memo", f"qed-payout:{p['bounty_id']}:{p['commit_id']}")
+    p.setdefault("sol", p["lamports"] / 1e9)
+    p["instructions_for_signers"] = [
+        "This is an unsigned description. The QED backend holds no keys and never signs or sends anything; "
+        "the team signs every payout by hand from the team wallet.",
+        f"Check first: commit #{p['commit_id']} is the earliest valid commit for {p['bounty_id']}, its on-chain memo "
+        f"names payee {p['to']}, and the checker accepted the revealed archive.",
+        f"Send exactly {p['sol']} SOL ({p['lamports']} lamports) from the team wallet to {p['to']}, with the memo "
+        f"{p['memo']} (it lets anyone match the payout to the commit).",
+        "Check the recipient address character by character before signing. The server then verifies the transfer "
+        "on chain (amount, recipient, memo, sending wallet) before it marks the bounty paid.",
+    ]
+    return p
+
+
+def ensure_proposal(conn, b: Bounty, now: float, squads: bool = True) -> dict | None:
     """Create the payout proposal for a payable bounty once. Returns it if created now."""
     st = get_state(conn, b.id)
     wid = st["winner_commit_id"]
@@ -200,6 +218,8 @@ def ensure_proposal(conn, b: Bounty, now: float) -> dict | None:
     payee = conn.execute("SELECT payee FROM commits WHERE id = ?", (wid,)).fetchone()["payee"]
     try:
         proposal = build_payout_proposal(b.id, wid, payee, b.lamports)
+        if not squads:
+            proposal = _team_wallet_proposal(proposal)
     except Exception as e:  # never let a bad proposal break the tick; it is retried next tick
         log.exception("%s: build_payout_proposal failed", b.id)
         db.log_event(conn, now, "proposal-error", b.id, wid, str(e)[:500])
@@ -226,7 +246,7 @@ def advance(conn, ctx: Ctx, now: float) -> dict:
             conn.execute("UPDATE bounty_state SET phase = 'payable', updated_at = ? WHERE bounty_id = ?", (now, b.id))
             db.log_event(conn, now, "payable", b.id, st["winner_commit_id"])
             out["payable"].append(b.id)
-        p = ensure_proposal(conn, b, now)
+        p = ensure_proposal(conn, b, now, squads=ctx.settings.payout_require_squads)
         if p:
             out["proposals"].append(p)
     return out

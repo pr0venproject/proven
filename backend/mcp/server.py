@@ -87,7 +87,7 @@ Workflow:
 5. submit_commit(..., tx_signature) -> commit_id and reveal_deadline.
 6. reveal(commit_id, archive_base64) before the deadline; then poll commit_status(commit_id).
 Keep the archive private until your commit is registered. {COPY_WARNING}
-A human multisig reviews and pays the winner; nothing here moves funds."""
+A person on the team reviews and pays the winner from the team wallet; nothing here moves funds."""
 
 
 # ------------------------------------------------------------------ helpers
