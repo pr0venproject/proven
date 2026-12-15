@@ -27,13 +27,15 @@ from ._jsonrpc import DEFAULT_TIMEOUT, RpcError, call, urllib_transport
 from .memo import b58decode, is_valid_signature
 
 __all__ = ["verify_commit_memo", "extract_memos", "first_signer", "account_keys",
-           "MEMO_PROGRAM_ID", "LEGACY_MEMO_PROGRAM_ID", "MEMO_PROGRAM_IDS", "RpcError"]
+           "MEMO_PROGRAM_ID", "LEGACY_MEMO_PROGRAM_ID", "MEMO_V4_PROGRAM_ID", "MEMO_PROGRAM_IDS", "RpcError"]
 
 log = logging.getLogger("qed_solana")
 
 MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 LEGACY_MEMO_PROGRAM_ID = "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo"
-MEMO_PROGRAM_IDS = frozenset({MEMO_PROGRAM_ID, LEGACY_MEMO_PROGRAM_ID})
+# Memo v4 (p-memo, the Pinocchio rebuild of SPL Memo): what newer Solana CLI releases use for --with-memo
+MEMO_V4_PROGRAM_ID = "Memo4c2pN8afCj432Lb7RMVKi9PbQnnW7ewFFaV3oAH"
+MEMO_PROGRAM_IDS = frozenset({MEMO_PROGRAM_ID, LEGACY_MEMO_PROGRAM_ID, MEMO_V4_PROGRAM_ID})
 COMMITMENTS = ("confirmed", "finalized")
 
 _INVOKE_RE = re.compile(r"^Program (\w+) invoke \[\d+\]$")

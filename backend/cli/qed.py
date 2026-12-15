@@ -509,8 +509,8 @@ payee:          {payee}  <- the reward goes to this address; check it
 
 Sign and send this memo YOURSELF, from your own wallet. QED never asks for
 your keys and this tool sends nothing. Any transaction works if it contains
-one SPL Memo instruction (program {MEMO_PROGRAM_ID})
-whose text is exactly the line above, for example with the Solana CLI:
+one SPL Memo instruction (program {MEMO_PROGRAM_ID}, or Memo v4
+Memo4c2pN8afCj432Lb7RMVKi9PbQnnW7ewFFaV3oAH) whose text is exactly the line above, for example with the Solana CLI:
 
   solana transfer {payee} 0 --allow-unfunded-recipient --with-memo '{memo}'
 

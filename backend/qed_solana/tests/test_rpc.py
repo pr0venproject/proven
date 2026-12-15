@@ -10,7 +10,7 @@ from qed_solana._jsonrpc import RpcError, urllib_transport
 from qed_solana.memo import b58encode, build_memo
 from qed_solana.rpc import verify_commit_memo
 
-from .fixtures import (MEMO_V1, MEMO_V2, SQUADS_V4, SYSTEM, FakeRpc, key, memo_ix, memo_logs,
+from .fixtures import (MEMO_V1, MEMO_V2, MEMO_V4, SQUADS_V4, SYSTEM, FakeRpc, key, memo_ix, memo_logs,
                        memo_tx, null_response, rand_pubkey, rand_signature, rpc_error,
                        transfer_ix, tx_response)
 
@@ -90,6 +90,21 @@ def test_legacy_memo_program(case):
     sig, signer, memo = case
     res = verify(sig, memo, FakeRpc({"getTransaction": memo_tx(sig, signer, memo, MEMO_V1)}))
     assert res["ok"], res
+
+
+def test_memo_v4_program(case):
+    # newer Solana CLI releases send --with-memo through p-memo (Memo v4); recorded shape of a real
+    # mainnet commit: a self-transfer plus the memo instruction, parsed by the RPC as "spl-memo"
+    sig, signer, memo = case
+    res = verify(sig, memo, FakeRpc({"getTransaction": memo_tx(sig, signer, memo, MEMO_V4)}))
+    assert res["ok"], res
+
+
+def test_memo_v4_unparsed_data(case):
+    sig, signer, memo = case
+    ix = {"accounts": [], "data": b58encode(memo.encode()), "programId": MEMO_V4, "stackHeight": 1}
+    resp = tx_response(signature=sig, signer=signer, instructions=[ix], extra_keys=[key(MEMO_V4)])
+    assert verify(sig, memo, FakeRpc({"getTransaction": resp}))["ok"]
 
 
 def test_unparsed_memo_data_base58(case):
