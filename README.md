@@ -59,7 +59,19 @@ tar czf /tmp/solution.tar.gz -C practice Solution.lean
 python3 checker/check.py bounties/000-practice-transfer /tmp/solution.tar.gz
 ```
 
-You get the same JSON verdict the server signs. To see a rejection, pack one of the mistakes as `Solution.lean`:
+You get the same JSON verdict the server signs. The command-line client does the packing and prints the steps:
+
+```bash
+python3 backend/cli/qed.py check QED-000 practice/Solution.lean
+# ✓ built in sandbox, no network
+# ✓ type = Bounty.Target
+# ✓ axioms: propext, Quot.sound
+# ✓ leanchecker replay
+# ACCEPTED
+```
+
+For an open bounty that is not in this repository, `qed check` downloads its published statement from the server
+(`QED_API`, default `https://provenfun.xyz`). To see a rejection, pack one of the mistakes as `Solution.lean`:
 
 ```bash
 mkdir -p /tmp/bad && cp practice/mistake-sorry.lean /tmp/bad/Solution.lean

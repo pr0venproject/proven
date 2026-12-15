@@ -289,3 +289,81 @@ def test_injected_transport():
     assert code == 0 and "status: verified" in out
     assert calls[0][:2] == ("GET", "https://qed.example.test/api/commits/9")
     assert calls[0][2]["User-Agent"].startswith("qed-cli/")
+
+
+# ------------------------------------------------------------------ check (local run of the open checker)
+
+def _fake_lean(tmp_path, monkeypatch):
+    home = tmp_path / "lean"
+    (home / "bin").mkdir(parents=True)
+    (home / "bin" / "lean").write_bytes(b"")
+    monkeypatch.setenv("LEAN_HOME", str(home))
+
+
+def _verdict_checker(tmp_path, result, reason=None, axioms=("propext", "Quot.sound"), code=None):
+    p = tmp_path / "fake_check.py"
+    v = {"bounty": "QED-004", "result": result, "reason": reason, "axioms": list(axioms), "lean": "4.34.0", "seconds": 1.5}
+    p.write_bytes(("import json, sys\n"
+                   f"v = json.loads({json.dumps(json.dumps(v))})\n"
+                   "json.dump(v, open(sys.argv[sys.argv.index('--json') + 1], 'w'))\n"
+                   f"sys.exit({code if code is not None else (0 if result == 'accepted' else 3 if result == 'error' else 1)})\n").encode())
+    return str(p)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the checker sandbox is Linux-only")
+@pytest.mark.parametrize("result,reason,code,want", [
+    ("accepted", None, 0, ["✓ built in sandbox, no network", "✓ type = Bounty.Target",
+                           "✓ axioms: propext, Quot.sound", "✓ leanchecker replay", "ACCEPTED (1.5 s)"]),
+    ("rejected", "forbidden token `sorry` in Solution.lean:6", 1, ["✗ forbidden token `sorry`", "REJECTED"]),
+    ("error", "statement failed to build (checker problem, not yours)", 3, ["could not check: statement failed"]),
+])
+def test_check_prints_the_checker_steps(proof_dir, tmp_path, monkeypatch, api, result, reason, code, want):
+    _fake_lean(tmp_path, monkeypatch)
+    chk = _verdict_checker(tmp_path, result, reason)
+    c, out, err = run(["check", "QED-004", str(proof_dir), "--checker", chk])
+    assert c == code, err
+    for line in want:
+        assert line in out, out
+    assert ("archive sha256" in out) == (result == "accepted")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the checker sandbox is Linux-only")
+def test_check_downloads_a_statement_this_clone_does_not_have(proof_dir, tmp_path, monkeypatch, api):
+    _fake_lean(tmp_path, monkeypatch)
+    seen = tmp_path / "seen.json"
+    p = tmp_path / "spy_check.py"
+    p.write_bytes(("import json, os, sys\n"
+                   "d = sys.argv[1]\n"
+                   f"json.dump({{'meta': json.load(open(os.path.join(d, 'bounty.json'))), "
+                   f"'stmt': open(os.path.join(d, 'Bounty.lean')).read()}}, open({str(seen)!r}, 'w'))\n"
+                   "json.dump({'result': 'accepted', 'axioms': [], 'seconds': 0.1}, open(sys.argv[sys.argv.index('--json') + 1], 'w'))\n"
+                   "sys.exit(0)\n").encode())
+    monkeypatch.setattr(qed, "REPO_DIR", str(tmp_path / "no-repo"))
+    c, out, err = run(["check", "QED-004", str(proof_dir), "--checker", str(p)])
+    assert c == 0, err
+    got = json.loads(seen.read_text())
+    assert got["stmt"] == fake_api.SOURCE and got["meta"]["id"] == "QED-004"
+    assert got["meta"]["statement_sha256"] == hashlib.sha256(fake_api.SOURCE.encode()).hexdigest()
+    assert "downloaded statement" in out
+
+
+def test_check_says_what_is_missing(proof_dir, tmp_path, monkeypatch):
+    if not sys.platform.startswith("linux"):
+        c, out, err = run(["check", "QED-000", str(proof_dir)])
+        assert c == 1 and "Linux" in err
+        return
+    c, out, err = run(["check", "QED-000", str(proof_dir), "--checker", str(tmp_path / "nope.py")])
+    assert c == 1 and "checker not found" in err
+    monkeypatch.setenv("LEAN_HOME", str(tmp_path / "no-lean"))
+    c, out, err = run(["check", "QED-000", str(proof_dir), "--checker", _verdict_checker(tmp_path, "accepted")])
+    assert c == 1 and "Lean not found" in err
+
+
+@pytest.mark.skipif(not os.path.isfile(os.path.join(os.environ.get("LEAN_HOME", "/opt/lean-4.34.0-linux"), "bin", "lean")),
+                    reason="Lean 4.34.0 not installed")
+def test_check_real_checker_on_the_practice_proof():
+    """The banner's command, for real: the published practice solution passes the real checker."""
+    repo = os.path.dirname(BACKEND)
+    c, out, err = run(["check", "QED-000", os.path.join(repo, "practice", "Solution.lean")])
+    assert c == 0, out + err
+    assert "ACCEPTED" in out and "✓ leanchecker replay" in out

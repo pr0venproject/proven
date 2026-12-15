@@ -7,7 +7,7 @@ Uses the official `mcp` Python SDK when it is installed (v2 MCPServer or v1
 FastMCP); otherwise, or with QED_MCP_IMPL=minimal, a small built-in MCP
 JSON-RPC implementation over stdio (initialize, ping, tools/list, tools/call).
 
-Every tool calls the QED HTTP API (env QED_API, default http://127.0.0.1:8000),
+Every tool calls the QED HTTP API (env QED_API, default https://provenfun.xyz),
 except build_commit_memo and pack_solution which are pure local computations.
 The server holds no keys and never signs or sends a Solana transaction: the
 agent signs the commit memo transaction with its own wallet.

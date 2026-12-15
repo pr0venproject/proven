@@ -4,13 +4,14 @@
   qed bounties                         list bounties
   qed show QED-004                     statement, reward and rules
   qed get QED-004                      download Bounty.lean
+  qed check QED-004 [DIR|FILES...]     run the open checker locally, before you commit
   qed pack DIR|FILES... -o solution.tar.gz
   qed memo QED-004 --wallet PAYEE --archive solution.tar.gz
   qed commit QED-004 --wallet PAYEE --archive solution.tar.gz --tx SIGNATURE
   qed reveal COMMIT_ID solution.tar.gz
   qed status COMMIT_ID
 
-API base: --api URL, or env QED_API (default http://127.0.0.1:8000).
+API base: --api URL, or env QED_API (default https://provenfun.xyz, the public server).
 
 You sign the commit memo transaction yourself, with your own wallet. This tool
 never asks for, reads or stores a private key, and never sends a transaction.
@@ -24,8 +25,10 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,7 +36,7 @@ import uuid
 
 __version__ = "0.1.0"
 
-DEFAULT_API = "http://127.0.0.1:8000"
+DEFAULT_API = "https://provenfun.xyz"
 MEMO_PROGRAM_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr"
 
 # Archive rules, mirrored from the checker (checker/check.py is authoritative).
@@ -474,6 +477,101 @@ def cmd_get(args, api: Api, out):
     return 0
 
 
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # .../proven
+
+
+def _local_bounty_dir(bid: str) -> str | None:
+    """This repository's own folder for the bounty, if it has one (the practice bounty always)."""
+    root = os.path.join(REPO_DIR, "bounties")
+    if not os.path.isdir(root):
+        return None
+    for name in sorted(os.listdir(root)):
+        meta = os.path.join(root, name, "bounty.json")
+        try:
+            with open(meta, encoding="utf-8") as f:
+                if json.load(f).get("id") == bid and os.path.isfile(os.path.join(root, name, "Bounty.lean")):
+                    return os.path.join(root, name)
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
+
+
+def cmd_check(args, api: Api, out):
+    """Pack the proof exactly as `qed pack` does and run checker/check.py on it: the same file the server runs."""
+    bid = normalize_bounty_id(args.bounty)
+    if not sys.platform.startswith("linux"):
+        raise QedError("the checker builds Lean in a Linux sandbox (unshare, prlimit): run `qed check` on Linux, "
+                       "or in a Linux VM or container with Lean 4.34.0")
+    checker = args.checker or os.environ.get("QED_CHECKER") or os.path.join(REPO_DIR, "checker", "check.py")
+    if not os.path.isfile(checker):
+        raise QedError(f"checker not found at {checker}: run qed from a clone of "
+                       "https://github.com/pr0venproject/proven, or pass --checker PATH")
+    lean_home = os.environ.get("LEAN_HOME", "/opt/lean-4.34.0-linux")
+    if not os.path.isfile(os.path.join(lean_home, "bin", "lean")):
+        raise QedError(f"Lean not found in {lean_home}: install Lean 4.34.0 and set LEAN_HOME (see the README)")
+
+    notes: list[str] = []
+    files = collect_files(args.inputs or ["."], notes)
+    data = pack_bytes(files)
+    for n in notes:
+        print(f"note: {n}", file=out)
+    for w in lint(files):
+        print(f"warning: {w}", file=out)
+
+    with tempfile.TemporaryDirectory(prefix="qed-check-") as tmp:
+        bdir = args.bounty_dir or _local_bounty_dir(bid)
+        source = "local" if bdir else "downloaded"
+        if not bdir:                                   # not in this clone: fetch the published statement
+            bdir = os.path.join(tmp, "bounty")
+            os.mkdir(bdir)
+            stmt = api.get_bytes(f"/api/bounties/{bid}/Bounty.lean")
+            meta = api.get_json(f"/api/bounties/{bid}")
+            if not isinstance(meta, dict) or not meta.get("statement_sha256"):
+                raise QedError(f"{bid}: the server gave no statement_sha256")
+            meta["id"] = bid
+            with open(os.path.join(bdir, "Bounty.lean"), "wb") as f:
+                f.write(stmt)
+            with open(os.path.join(bdir, "bounty.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f)
+        arch = os.path.join(tmp, "solution.tar.gz")
+        with open(arch, "wb") as f:
+            f.write(data)
+        verdict_path = os.path.join(tmp, "verdict.json")
+        print(f"checking {len(files)} file(s) against {bid} ({source} statement) with {os.path.relpath(checker)}", file=out)
+        env = dict(os.environ, LEAN_HOME=lean_home)
+        try:
+            proc = subprocess.run([sys.executable, checker, bdir, arch, "--json", verdict_path],
+                                  capture_output=True, env=env, timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            raise QedError(f"the checker did not finish in {args.timeout} s")
+        try:
+            with open(verdict_path, encoding="utf-8") as f:
+                v = json.load(f)
+        except (OSError, ValueError):
+            tail = (proc.stderr or b"").decode(errors="replace").strip()[-400:]
+            raise QedError(f"the checker gave no verdict (exit {proc.returncode}){': ' + tail if tail else ''}")
+
+    secs = v.get("seconds")
+    took = f" ({secs} s)" if secs is not None else ""
+    if args.json:
+        print(json.dumps(v, indent=2), file=out)
+    elif v.get("result") == "accepted":
+        ax = v.get("axioms") or []
+        print("\u2713 built in sandbox, no network", file=out)
+        print("\u2713 type = Bounty.Target", file=out)
+        print(f"\u2713 axioms: {', '.join(ax) if ax else 'none'}", file=out)
+        print("\u2713 leanchecker replay", file=out)
+        print(f"ACCEPTED{took}", file=out)
+    elif v.get("result") == "error":
+        print(f"could not check: {v.get('reason')}", file=out)
+    else:
+        print(f"\u2717 {v.get('reason')}", file=out)
+        print(f"REJECTED{took}", file=out)
+    if not args.json and v.get("result") == "accepted":
+        print(f"archive sha256 {sha256_bytes(data)}  (`qed pack` writes these exact bytes: commit that archive)", file=out)
+    return {"accepted": 0, "rejected": 1}.get(v.get("result"), 3)
+
+
 def cmd_pack(args, api, out):
     notes: list[str] = []
     files = collect_files(args.inputs, notes)
@@ -606,6 +704,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-o", "--output", default="Bounty.lean")
     s.add_argument("-f", "--force", action="store_true", help="overwrite an existing file")
     s.set_defaults(func=cmd_get)
+
+    s = sub.add_parser("check", parents=[common], help="run the open checker locally on your proof (Linux, Lean 4.34.0)")
+    s.add_argument("bounty")
+    s.add_argument("inputs", nargs="*", metavar="DIR|FILE", help="proof files or folder (default: this folder)")
+    s.add_argument("--checker", help="path to checker/check.py (default: the one in this repository)")
+    s.add_argument("--bounty-dir", help="a bounty folder with Bounty.lean and bounty.json (default: this "
+                                        "repository's, else the statement published by the server)")
+    s.add_argument("--timeout", type=int, default=7200, help="seconds before giving up (default 7200)")
+    s.set_defaults(func=cmd_check)
 
     s = sub.add_parser("pack", parents=[common], help="pack .lean files into a deterministic tar.gz")
     s.add_argument("inputs", nargs="+", metavar="DIR|FILE")
