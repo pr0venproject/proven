@@ -16,6 +16,9 @@ Steps
 Submitted code only ever runs inside steps 5 and 6: in a fresh user and
 network namespace (no network), with wall-clock, memory and process limits and
 a minimal environment. On the server the checker runs as an unprivileged user.
+
+Exit code: 0 accepted, 1 rejected (a verdict on the proof), 3 could not check (our side:
+the statement did not build, the bounty file changed) - result 'error', never a rejection.
 """
 import hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time
 
@@ -132,6 +135,10 @@ class Reject(Exception):
     pass
 
 
+class Fault(Exception):
+    """The checker could not check (our side, not the proof): result 'error', exit code 3, never a rejection."""
+
+
 def sha256(b):
     return hashlib.sha256(b).hexdigest()
 
@@ -228,7 +235,7 @@ def check(bounty_dir, archive_path):
         v['bounty'] = meta['id']
         stmt = open(os.path.join(bounty_dir, 'Bounty.lean'), 'rb').read()
         if sha256(stmt) != meta['statement_sha256']:
-            raise Reject('statement hash mismatch — the bounty file was changed')
+            raise Fault('statement hash mismatch — the bounty file was changed')
         raw = open(archive_path, 'rb').read()
         v['archive_sha256'] = sha256(raw)
 
@@ -300,7 +307,7 @@ def check(bounty_dir, archive_path):
         env = {'PATH': f'{LEAN_HOME}/bin:/usr/bin:/bin', 'LEAN_PATH': f'{work}:{LEAN_HOME}/lib/lean', 'HOME': work}
         r = sandboxed([LEAN, '-o', 'Bounty.olean', 'Bounty.lean'], work, env, 120)
         if r.returncode:
-            raise Reject('statement failed to build (checker problem, not yours)')
+            raise Fault('statement failed to build (checker problem, not yours): ' + (r.stdout + r.stderr).strip()[:300])
         budget = TIME_LIMIT
         for m in order:
             left = int(budget - (time.time() - t0))
@@ -342,6 +349,8 @@ def check(bounty_dir, archive_path):
         v['result'] = 'accepted'
     except Reject as e:
         v['reason'] = str(e)
+    except Fault as e:
+        v['result'], v['reason'] = 'error', str(e)
     finally:
         v['seconds'] = round(time.time() - t0, 1)
         shutil.rmtree(work, ignore_errors=True)
@@ -356,4 +365,4 @@ if __name__ == '__main__':
     print(json.dumps(res, indent=2))
     if '--json' in sys.argv:
         json.dump(res, open(sys.argv[sys.argv.index('--json') + 1], 'w'), indent=2)
-    sys.exit(0 if res['result'] == 'accepted' else 1)
+    sys.exit(0 if res['result'] == 'accepted' else 3 if res['result'] == 'error' else 1)

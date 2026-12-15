@@ -185,16 +185,117 @@ def test_checker_timeout_is_rejected(make_harness, tmp_path):
     assert c["state"] == "rejected" and "timeout" in c["verdict"]["reason"]
 
 
-def test_checker_crash_retries_then_rejects(make_harness, tmp_path):
-    chk = _fake_checker(tmp_path, "import sys; sys.exit(3)\n")
+def _flaky_checker(tmp_path, ok_flag):
+    """Crashes until ok_flag exists, then accepts whatever it is given."""
+    return _fake_checker(tmp_path, f"""
+        import hashlib, json, os, sys
+        if not os.path.exists({str(ok_flag)!r}):
+            sys.exit(5)
+        raw = open(sys.argv[2], 'rb').read()
+        v = {{"bounty": "QED-004", "archive_sha256": hashlib.sha256(raw).hexdigest(), "result": "accepted",
+             "reason": None, "axioms": [], "lean": "4.34.0", "seconds": 0.0}}
+        json.dump(v, open(sys.argv[sys.argv.index('--json') + 1], 'w'))
+        sys.exit(0)
+    """)
+
+
+def test_checker_crash_is_never_a_signed_rejection(make_harness, tmp_path):
+    ok = tmp_path / "checker-fixed"
+    qed = make_harness(checker=_flaky_checker(tmp_path, ok))
+    early, late = qed.archive("-- early\n"), qed.archive("-- late\n")
+    r1, r2 = qed.commit(early), qed.commit(late)
+    qed.reveal(r1["id"], early)
+    assert qed.work()["processed"] == 3                  # three quick tries, then parked
+    c = qed.get_commit(r1["id"])
+    assert c["state"] == "stalled" and c["verdict"] is None
+    assert qed.c.get("/api/verdicts").json() == []      # nothing signed
+    ok.write_text("1")                                    # the checker works again; a later proof is accepted
+    qed.reveal(r2["id"], late)
+    qed.work()
+    assert qed.get_commit(r2["id"])["state"] == "accepted"
+    assert qed.bounty()["status"] == "pending-check"     # the race waits for the stalled earlier commit
+    qed.clock.advance(seconds=601)
+    assert qed.work()["retried_stalled"] == 1
+    assert qed.get_commit(r1["id"])["state"] == "accepted"
+    assert qed.bounty()["winner"]["commit_id"] == r1["id"]  # it kept its place
+
+
+def test_checker_could_not_check_exit_3(make_harness, tmp_path):
+    chk = _fake_checker(tmp_path, """
+        import json, sys
+        v = {"bounty": "QED-004", "archive_sha256": None, "result": "error",
+             "reason": "statement failed to build (checker problem, not yours)", "axioms": None}
+        json.dump(v, open(sys.argv[sys.argv.index('--json') + 1], 'w'))
+        sys.exit(3)
+    """)
     qed = make_harness(checker=chk)
     data = qed.archive("-- whatever\n")
     r = qed.commit(data)
     qed.reveal(r["id"], data)
-    assert qed.work()["processed"] == 3
+    qed.work()
     c = qed.get_commit(r["id"])
-    assert c["state"] == "rejected" and c["verdict"]["reason"].startswith("checker error")
-    assert c["job"]["attempts"] == 3
+    assert c["state"] == "stalled" and c["verdict"] is None
+    conn = qed.ctx.connect()                              # the reason stays in the server's own records
+    err = conn.execute("SELECT error FROM jobs WHERE commit_id = ?", (r["id"],)).fetchone()[0]
+    conn.close()
+    assert "statement failed to build" in err
+
+
+def test_admin_retry_and_explicit_reject_of_a_stalled_check(make_harness, tmp_path):
+    ok = tmp_path / "checker-fixed"
+    qed = make_harness(checker=_flaky_checker(tmp_path, ok))
+    a, b = qed.archive("-- a\n"), qed.archive("-- b\n")
+    r1, r2 = qed.commit(a), qed.commit(b)
+    qed.reveal(r1["id"], a)
+    qed.reveal(r2["id"], b)
+    qed.work()
+    assert {qed.get_commit(r1["id"])["state"], qed.get_commit(r2["id"])["state"]} == {"stalled"}
+    assert qed.c.post(f"/api/admin/retry-check/{r1['id']}").status_code in (401, 403)
+    r = qed.c.post(f"/api/admin/reject-stalled/{r1['id']}", json={"reason": "archive kills the builder"}, headers=qed.admin)
+    assert r.status_code == 200, r.text
+    c = qed.get_commit(r1["id"])
+    assert c["state"] == "rejected" and c["verdict"]["reason"].startswith("admin decision after checker failures")
+    ok.write_text("1")
+    assert qed.c.post(f"/api/admin/retry-check/{r2['id']}", headers=qed.admin).status_code == 200
+    assert qed.c.post(f"/api/admin/retry-check/{r2['id']}", headers=qed.admin).status_code == 409
+    qed.work()
+    assert qed.bounty()["winner"]["commit_id"] == r2["id"]
+
+
+def test_lost_job_is_requeued_at_startup(make_harness, tmp_path):
+    from app import db
+    from app.worker import repair_queue
+    ok = tmp_path / "checker-fixed"
+    ok.write_text("1")
+    qed = make_harness(checker=_flaky_checker(tmp_path, ok))
+    data = qed.archive("-- lost\n")
+    r = qed.commit(data)
+    qed.reveal(r["id"], data)
+    conn = qed.ctx.connect()
+    with db.tx(conn):                                     # an old bug could leave a queued commit with a dead job
+        conn.execute("UPDATE jobs SET status = 'error' WHERE commit_id = ?", (r["id"],))
+    conn.close()
+    assert qed.work()["processed"] == 0
+    assert repair_queue(qed.ctx) == 1
+    qed.work()
+    assert qed.get_commit(r["id"])["state"] == "accepted"
+
+
+def test_bounty_missing_from_catalog_parks_the_check(make_harness, tmp_path):
+    ok = tmp_path / "checker-fixed"
+    ok.write_text("1")
+    qed = make_harness(checker=_flaky_checker(tmp_path, ok))
+    data = qed.archive("-- gone\n")
+    r = qed.commit(data)
+    qed.reveal(r["id"], data)
+    real = qed.ctx.catalog.get
+    qed.ctx.catalog.get = lambda bid: None if bid == "QED-004" else real(bid)
+    qed.work()
+    qed.ctx.catalog.get = real
+    assert qed.get_commit(r["id"])["state"] == "stalled"  # not lost: parked, retried later
+    qed.clock.advance(seconds=601)
+    qed.work()
+    assert qed.get_commit(r["id"])["state"] == "accepted"
 
 
 def test_fifo_queue(make_harness, tmp_path):
@@ -215,3 +316,69 @@ def test_fifo_queue(make_harness, tmp_path):
         qed.reveal(ids[i], datas[i])
     qed.work()
     assert log.read_text().split() == [qed.sha(datas[i]) for i in (2, 0, 1)]
+
+
+def _accepting_checker(tmp_path):
+    return _fake_checker(tmp_path, """
+        import hashlib, json, sys
+        raw = open(sys.argv[2], 'rb').read()
+        v = {"bounty": None, "archive_sha256": hashlib.sha256(raw).hexdigest(), "result": "accepted",
+             "reason": None, "axioms": [], "lean": "4.34.0", "seconds": 0.0}
+        json.dump(v, open(sys.argv[sys.argv.index('--json') + 1], 'w'))
+        sys.exit(0)
+    """)
+
+
+def test_feed_stats_and_verdicts_share_one_rule(make_harness, tmp_path):
+    from app import db
+    qed = make_harness(checker=_accepting_checker(tmp_path))
+    pub = qed.archive("-- public\n")
+    r1 = qed.commit(pub)
+    qed.reveal(r1["id"], pub)
+    qed.work()
+    qed.clock.advance(seconds=5)
+    prac = qed.archive("-- practice\n")                  # a fresher accepted proof on a hidden (practice) bounty
+    r2 = qed.commit(prac, bounty="QED-000")
+    qed.reveal(r2["id"], prac)
+    qed.work()
+    feed = qed.c.get("/api/feed?limit=1").json()
+    assert [f["commit_id"] for f in feed] == [r1["id"]]  # hidden rows are filtered before LIMIT
+    assert [v["commit_id"] for v in qed.c.get("/api/verdicts?limit=1").json()] == [r1["id"]]
+    assert len(qed.c.get("/api/verdicts?bounty_id=QED-000").json()) == 1
+    st = qed.c.get("/api/stats").json()
+    assert (st["commits"], st["accepted"], st["provers"]) == (1, 1, 1)
+    real = qed.ctx.catalog.get                            # the practice folder disappears: old numbers stay the same
+    qed.ctx.catalog.get = lambda bid: None if bid == "QED-000" else real(bid)
+    assert qed.c.get("/api/stats").json()["commits"] == 1
+    assert [f["commit_id"] for f in qed.c.get("/api/feed").json()] == [r1["id"]]
+    qed.ctx.catalog.get = real
+    conn = qed.ctx.connect()
+    with db.tx(conn):
+        conn.execute("UPDATE commits SET state = 'superseded' WHERE id = ?", (r1["id"],))
+    conn.close()
+    st = qed.c.get("/api/stats").json()
+    assert (st["commits"], st["accepted"], st["provers"]) == (0, 0, 0)   # every count moves together
+
+
+def test_old_database_gets_the_hidden_column(tmp_path, monkeypatch, env, clock):
+    import sqlite3
+    from app import db
+    path = tmp_path / "data" / "qed.sqlite3"            # where Settings.db_path points in the test env
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = db.SCHEMA.replace(",\n    -- 1 for practice/test bounties, fixed when the commit is made: public numbers never depend on later catalog edits\n    hidden          INTEGER", "")
+    assert "hidden" not in old.split("CREATE TABLE IF NOT EXISTS commits")[1].split(");")[0]
+    c = sqlite3.connect(path)
+    c.executescript(old)
+    c.execute("INSERT INTO commits (bounty_id, payee, archive_sha256, tx_signature, memo, slot, received_at, commit_time, "
+              "reveal_deadline, state) VALUES ('QED-000', 'p', 's', 't', 'm', 1, 0, 0, 0, 'accepted')")
+    c.commit(); c.close()
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    from app.settings import Settings
+    s = Settings.from_env()
+    assert s.db_path == path
+    with TestClient(create_app(settings=s, clock=clock)):
+        pass
+    c = sqlite3.connect(path)
+    assert c.execute("SELECT hidden FROM commits").fetchone()[0] == 1   # practice: filled from the catalog
+    c.close()

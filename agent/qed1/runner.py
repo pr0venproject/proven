@@ -127,8 +127,19 @@ def guard_reference(cfg: Config) -> None:
                              + ", ".join(bad[:5]) + ". Run it on a machine that has only the public bounties.")
 
 
+def check_paths(cfg: Config) -> None:
+    """Say plainly which configured path is missing, instead of failing later with a traceback."""
+    missing = [f"{name} = {p}" for name, p, ok in (
+        ("QED1_BOUNTIES_DIR", cfg.bounties_dir, cfg.bounties_dir.is_dir()),
+        ("QED1_CHECKER", cfg.checker, cfg.checker.is_file())) if not ok]
+    if missing:
+        raise RefusedToStart("QED-1 cannot start, not found: " + "; ".join(missing)
+                             + ". Unset these in .env to use the repository's own folders, or point them at the real files.")
+
+
 class Agent:
     def __init__(self, cfg: Config, model=chat, clock=time.time, sleep=time.sleep, journal: Journal | None = None):
+        check_paths(cfg)
         guard_reference(cfg)
         self.cfg, self.model, self.clock, self.sleep = cfg, model, clock, sleep
         self.chk = lean.load_checker(cfg.checker)

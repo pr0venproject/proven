@@ -4,6 +4,7 @@ Commit states
   committed  on-chain commit registered, archive not revealed yet
   queued     revealed, waiting for the checker
   checking   checker running
+  stalled    the checker itself failed (no verdict on the proof): retried every few minutes, keeps its place
   accepted   checker accepted the proof
   rejected   checker rejected the proof
   lapsed     reveal deadline missed
@@ -35,7 +36,8 @@ from .signing import Signer, load_or_create_key
 
 log = logging.getLogger("qed.logic")
 
-UNRESOLVED = ("committed", "queued", "checking")
+UNRESOLVED = ("committed", "queued", "checking", "stalled")
+_UNRES_PH = ",".join("?" * len(UNRESOLVED))
 RESOLVED_LOSERS = ("rejected", "lapsed", "voided")
 OPEN_STATUSES = ("open", "pending-check")
 
@@ -100,7 +102,7 @@ def renumber(conn, bounty_id: str) -> None:
 
 
 def unresolved_counts(conn) -> dict[str, int]:
-    q = "SELECT bounty_id, COUNT(*) n FROM commits WHERE state IN (?,?,?) GROUP BY bounty_id"
+    q = f"SELECT bounty_id, COUNT(*) n FROM commits WHERE state IN ({_UNRES_PH}) GROUP BY bounty_id"
     return {r["bounty_id"]: r["n"] for r in conn.execute(q, UNRESOLVED)}
 
 
@@ -126,7 +128,7 @@ def status_of(b: Bounty, st: sqlite3.Row, unresolved: int, now: float | None = N
 
 def bounty_status(conn, b: Bounty, now: float | None = None) -> str:
     st = get_state(conn, b.id)
-    n = conn.execute("SELECT COUNT(*) FROM commits WHERE bounty_id = ? AND state IN (?,?,?)",
+    n = conn.execute(f"SELECT COUNT(*) FROM commits WHERE bounty_id = ? AND state IN ({_UNRES_PH})",
                      (b.id, *UNRESOLVED)).fetchone()[0]
     return status_of(b, st, n, now)
 
@@ -137,7 +139,7 @@ def arena_results(conn, b: Bounty) -> dict:
     rows = conn.execute("SELECT c.*, v.checked_at FROM commits c JOIN verdicts v ON v.commit_id = c.id "
                         "WHERE c.bounty_id = ? AND c.state = 'accepted' AND v.result = 'accepted' ORDER BY c.idx",
                         (b.id,)).fetchall()
-    first_open = conn.execute("SELECT MIN(idx) FROM commits WHERE bounty_id = ? AND state IN (?,?,?)",
+    first_open = conn.execute(f"SELECT MIN(idx) FROM commits WHERE bounty_id = ? AND state IN ({_UNRES_PH})",
                               (b.id, *UNRESOLVED)).fetchone()[0]
     seen, places = set(), []
     for r in rows:

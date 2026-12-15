@@ -43,6 +43,7 @@ class Settings:
     tick_interval_s: float = 30.0
     check_timeout_s: int | None = None                # default: bounty time_limit_s + 900
     check_max_attempts: int = 3                       # retries when the checker itself crashes
+    stall_retry_s: float = 600.0                      # a stalled check (checker failed, no verdict) is retried this often
     cors_origins: list[str] = field(default_factory=list)
     agent_public_dir: Path | None = None              # QED-1 public files (qed1.json, attempts.jsonl)
     agent_stale_s: float = 900                        # no heartbeat for this long -> shown as offline
@@ -82,6 +83,8 @@ class Settings:
         s.worker_enabled = _env_bool("QED_WORKER", True)
         s.poll_interval_s = _env_float("QED_POLL_INTERVAL_S", s.poll_interval_s)
         s.tick_interval_s = _env_float("QED_TICK_INTERVAL_S", s.tick_interval_s)
+        if os.environ.get("QED_STALL_RETRY_S"):
+            s.stall_retry_s = float(os.environ["QED_STALL_RETRY_S"])
         if os.environ.get("QED_CHECK_TIMEOUT_S"):
             s.check_timeout_s = int(os.environ["QED_CHECK_TIMEOUT_S"])
         if os.environ.get("QED_AGENT_PUBLIC_DIR"):

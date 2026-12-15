@@ -64,6 +64,12 @@ def run_checker(ctx: Ctx, b: Bounty, archive: Path, expected_sha: str) -> dict:
             proc.communicate()
             return _server_verdict(b, expected_sha, f"checker wall-clock timeout ({timeout}s)",
                                    round(time.monotonic() - t0, 1))
+        if proc.returncode == 3:                          # the checker could not check (e.g. the statement did not build)
+            try:
+                why = json.loads(out.read_text(encoding="utf-8")).get("reason")
+            except (OSError, ValueError, AttributeError):
+                why = None
+            raise CheckerError(f"checker could not check: {why or stderr.decode(errors='replace')[-300:]}")
         if proc.returncode not in (0, 1):
             raise CheckerError(f"checker exit {proc.returncode}: {stderr.decode(errors='replace')[-500:]}")
         try:
@@ -148,15 +154,22 @@ def process_next(ctx: Ctx) -> bool:
                 raise CheckerError("bad stored archive name")
             verdict = run_checker(ctx, b, ctx.settings.archives_dir / name, commit["archive_sha256"])
         except CheckerError as e:
+            # A failure of the checker is not a verdict on the proof: nothing is signed. After a few quick retries
+            # the check is parked as 'stalled' (it keeps its place, the race waits for it) and retried later.
             log.warning("job %s: %s (attempt %s)", job["id"], e, job["attempts"])
-            if job["attempts"] < ctx.settings.check_max_attempts or b is None:
-                with db.tx(conn):
-                    conn.execute("UPDATE jobs SET status = ?, error = ? WHERE id = ?",
-                                 ("queued" if b is not None else "error", str(e)[:1000], job["id"]))
-                    conn.execute("UPDATE commits SET state = 'queued' WHERE id = ? AND state = 'checking'",
-                                 (commit["id"],))
-                return True
-            verdict = _server_verdict(b, commit["archive_sha256"], f"checker error: {str(e)[:300]}", None)
+            now = ctx.clock()
+            stall = b is None or job["attempts"] >= ctx.settings.check_max_attempts
+            state = "stalled" if stall else "queued"
+            with db.tx(conn):
+                conn.execute("UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?",
+                             (state, str(e)[:1000], now if stall else None, job["id"]))
+                conn.execute("UPDATE commits SET state = ? WHERE id = ? AND state = 'checking'", (state, commit["id"]))
+                if stall:
+                    db.log_event(conn, now, "check-stalled", commit["bounty_id"], commit["id"], str(e)[:300])
+            if stall:
+                log.error("commit %s (%s): check stalled, retry in %ss: %s", commit["id"], commit["bounty_id"],
+                          int(ctx.settings.stall_retry_s), e)
+            return True
         _record(conn, ctx, job, commit, b, verdict)
         return True
     finally:
@@ -177,12 +190,75 @@ def reset_stale_jobs(ctx: Ctx) -> int:
         conn.close()
 
 
+def retry_stalled(ctx: Ctx, force_commit_id: int | None = None) -> int:
+    """Put stalled checks back in the queue: those parked for stall_retry_s, or one commit now (admin)."""
+    conn = ctx.connect()
+    try:
+        now = ctx.clock()
+        with db.tx(conn):
+            if force_commit_id is None:
+                rows = conn.execute("SELECT id, commit_id FROM jobs WHERE status = 'stalled' AND finished_at <= ?",
+                                    (now - ctx.settings.stall_retry_s,)).fetchall()
+            else:
+                rows = conn.execute("SELECT id, commit_id FROM jobs WHERE status = 'stalled' AND commit_id = ?",
+                                    (force_commit_id,)).fetchall()
+            for r in rows:
+                conn.execute("UPDATE jobs SET status = 'queued', attempts = 0, finished_at = NULL WHERE id = ?", (r["id"],))
+                conn.execute("UPDATE commits SET state = 'queued' WHERE id = ? AND state = 'stalled'", (r["commit_id"],))
+            return len(rows)
+    finally:
+        conn.close()
+
+
+def repair_queue(ctx: Ctx) -> int:
+    """Every commit waiting for the checker must have a live job; give one to any that lost it.
+    Call once at startup, after reset_stale_jobs, with no other worker running."""
+    conn = ctx.connect()
+    try:
+        now = ctx.clock()
+        with db.tx(conn):
+            rows = conn.execute("SELECT id, bounty_id FROM commits c WHERE state IN ('queued', 'checking') AND NOT EXISTS "
+                                "(SELECT 1 FROM jobs j WHERE j.commit_id = c.id AND j.status IN ('queued', 'running'))"
+                                ).fetchall()
+            for r in rows:
+                conn.execute("UPDATE commits SET state = 'queued' WHERE id = ?", (r["id"],))
+                conn.execute("INSERT INTO jobs (commit_id, status, enqueued_at) VALUES (?, 'queued', ?)", (r["id"], now))
+                db.log_event(conn, now, "requeued", r["bounty_id"], r["id"], "had no live check job")
+            if rows:
+                log.warning("requeued %s commit(s) that had no live check job", len(rows))
+            return len(rows)
+    finally:
+        conn.close()
+
+
+def reject_stalled(ctx: Ctx, commit_id: int, reason: str) -> dict:
+    """Admin decision on a check that keeps failing: record a signed rejection that says it was a decision."""
+    conn = ctx.connect()
+    try:
+        commit = conn.execute("SELECT * FROM commits WHERE id = ?", (commit_id,)).fetchone()
+        if commit is None or commit["state"] != "stalled":
+            raise logic.Conflict(f"commit {commit_id} is {commit['state'] if commit else 'missing'}, not stalled")
+        b = ctx.catalog.get(commit["bounty_id"])
+        if b is None:
+            raise logic.Conflict("the bounty is not in the catalog")
+        with db.tx(conn):
+            conn.execute("UPDATE commits SET state = 'checking' WHERE id = ? AND state = 'stalled'", (commit_id,))
+            job = conn.execute("SELECT * FROM jobs WHERE commit_id = ? ORDER BY id DESC LIMIT 1", (commit_id,)).fetchone()
+        commit = conn.execute("SELECT * FROM commits WHERE id = ?", (commit_id,)).fetchone()
+        verdict = _server_verdict(b, commit["archive_sha256"], f"admin decision after checker failures: {reason[:300]}", None)
+        _record(conn, ctx, job, commit, b, verdict)
+        return {"commit_id": commit_id, "state": "rejected"}
+    finally:
+        conn.close()
+
+
 def run_once(ctx: Ctx) -> dict:
     """Drain the queue (FIFO, one at a time), then advance time-based states."""
+    retried = retry_stalled(ctx)
     n = 0
     while process_next(ctx):
         n += 1
-    return {"processed": n, "tick": logic.tick(ctx)}
+    return {"processed": n, "retried_stalled": retried, "tick": logic.tick(ctx)}
 
 
 class WorkerThread(threading.Thread):
@@ -194,6 +270,7 @@ class WorkerThread(threading.Thread):
     def run(self) -> None:
         try:
             reset_stale_jobs(self.ctx)
+            repair_queue(self.ctx)
         except Exception:
             log.exception("could not reset stale jobs")
         last_tick = float("-inf")
@@ -201,6 +278,7 @@ class WorkerThread(threading.Thread):
             did = False
             try:
                 if time.monotonic() - last_tick >= self.ctx.settings.tick_interval_s:
+                    retry_stalled(self.ctx)
                     logic.tick(self.ctx)
                     last_tick = time.monotonic()
                 did = process_next(self.ctx)
@@ -225,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.once:
         if args.reset_stale:
             reset_stale_jobs(ctx)
+            repair_queue(ctx)
         print(json.dumps(run_once(ctx), indent=2))
         return 0
     t = WorkerThread(ctx)

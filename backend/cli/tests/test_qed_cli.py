@@ -47,8 +47,8 @@ def proof_dir(tmp_path):
     d = tmp_path / "proof"
     (d / "Lemmas").mkdir(parents=True)
     (d / ".lake").mkdir()
-    (d / "Solution.lean").write_text(PROOF)
-    (d / "Lemmas" / "A.lean").write_text("theorem a : True := trivial\n")
+    (d / "Solution.lean").write_bytes(PROOF.encode())
+    (d / "Lemmas" / "A.lean").write_bytes(b"theorem a : True := trivial\n")
     (d / "Bounty.lean").write_text("namespace Bounty\nend Bounty\n")  # from `qed get`: skipped
     (d / "lakefile.lean").write_text("import Lake\n")
     (d / ".lake" / "Junk.lean").write_text("junk")
@@ -83,11 +83,11 @@ def test_pack_is_deterministic(proof_dir, tmp_path):
             assert m.isfile() and m.mtime == 0 and m.uid == 0 and m.gid == 0
             assert m.uname == "" and m.gname == "" and m.mode == 0o644
             assert qed.NAME_RE.match(m.name)
-        assert tar.extractfile("Solution.lean").read().decode() == PROOF
+        assert tar.extractfile("Solution.lean").read() == PROOF.encode()   # byte for byte
 
 
 def test_pack_order_independent(tmp_path):
-    (tmp_path / "Solution.lean").write_text(PROOF)
+    (tmp_path / "Solution.lean").write_bytes(PROOF.encode())
     (tmp_path / "Helper.lean").write_text("def x := 1\n")
     s, h = str(tmp_path / "Solution.lean"), str(tmp_path / "Helper.lean")
     assert qed.pack_bytes(qed.collect_files([s, h])) == qed.pack_bytes(qed.collect_files([h, s]))

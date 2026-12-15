@@ -116,3 +116,33 @@ def test_other_dotfiles_are_still_refused(tmp_path):
     arch.write_bytes(_tar([('Solution.lean', b'theorem x : True := trivial'), ('.hidden.lean', b'x')]))
     v = check.check(PRACTICE, str(arch))
     assert v['result'] == 'rejected' and 'not allowed in archive' in v['reason'], v
+
+
+def _bounty_copy(tmp_path, statement: bytes, fix_hash: bool = True):
+    import hashlib, json, shutil
+    d = tmp_path / 'bounty'
+    shutil.copytree(PRACTICE, d, ignore=shutil.ignore_patterns('*.olean', '*.ilean'))
+    (d / 'Bounty.lean').write_bytes(statement)
+    if fix_hash:
+        meta = json.loads((d / 'bounty.json').read_text())
+        meta['statement_sha256'] = hashlib.sha256(statement).hexdigest()
+        (d / 'bounty.json').write_text(json.dumps(meta))
+    return str(d)
+
+
+@pytest.mark.skipif(not os.path.exists(os.path.join(LEAN_HOME, 'bin', 'lean')), reason='Lean 4.34.0 not installed')
+def test_statement_that_does_not_build_is_an_error_not_a_rejection(tmp_path):
+    """If our own statement fails to build, the proof was never checked: result 'error' (exit 3), never 'rejected'."""
+    d = _bounty_copy(tmp_path, b'def Bounty.Target : Prop := this is not lean\n')
+    arch = tmp_path / 'solution.tar.gz'
+    arch.write_bytes(_tar([('Solution.lean', open(SOLUTION, 'rb').read())]))
+    v = check.check(d, str(arch))
+    assert v['result'] == 'error' and 'statement failed to build' in v['reason'], v
+
+
+def test_changed_statement_file_is_an_error_not_a_rejection(tmp_path):
+    d = _bounty_copy(tmp_path, b'-- edited\n', fix_hash=False)
+    arch = tmp_path / 'solution.tar.gz'
+    arch.write_bytes(_tar([('Solution.lean', b'theorem x : True := trivial')]))
+    v = check.check(d, str(arch))
+    assert v['result'] == 'error' and 'statement hash mismatch' in v['reason'], v

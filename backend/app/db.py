@@ -31,14 +31,16 @@ CREATE TABLE IF NOT EXISTS commits (
     commit_time     REAL NOT NULL,
     reveal_deadline REAL NOT NULL,
     idx             INTEGER,
-    -- committed | queued | checking | accepted | rejected | lapsed | voided | superseded
+    -- committed | queued | checking | stalled | accepted | rejected | lapsed | voided | superseded
     state           TEXT NOT NULL,
     agent_name      TEXT,
     agent_model     TEXT,
     archive_file    TEXT,
     revealed_at     REAL,
     resolved_at     REAL,
-    void_reason     TEXT
+    void_reason     TEXT,
+    -- 1 for practice/test bounties, fixed when the commit is made: public numbers never depend on later catalog edits
+    hidden          INTEGER
 );
 -- QED-000 is reserved for the practice bounty: its solution is public, so the same archive may be committed many times
 CREATE UNIQUE INDEX IF NOT EXISTS commits_bounty_sha2
@@ -118,6 +120,9 @@ def init(path: Path) -> None:
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(commits)")}
+        if "hidden" not in cols:                       # databases made before the column existed
+            conn.execute("ALTER TABLE commits ADD COLUMN hidden INTEGER")
     finally:
         conn.close()
 

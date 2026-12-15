@@ -397,3 +397,33 @@ def test_hidden_paid_test_bounty_is_never_played(env):
     a = Agent(env, model=Stub([]))
     b = next(x for x in a.catalog() if x["id"] == "QED-001")
     assert a.eligible(b, time.time()) == (False, "test bounty (not played)")
+
+
+def test_example_env_works_from_any_folder(tmp_path, monkeypatch):
+    """Copying .env.example as is must not point QED-1 at server-only paths."""
+    from qed1.config import Config, REPO_DIR
+    for k in list(__import__("os").environ):
+        if k.startswith("QED1_"):
+            monkeypatch.delenv(k)
+    active = {}
+    for line in (Path(__file__).resolve().parents[1] / ".env.example").read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            active[k] = v
+    for k, v in active.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.chdir(tmp_path)                          # a copy somewhere else, no model call involved
+    c = Config.from_env()
+    assert not any(str(p).startswith("/srv/") for p in (c.bounties_dir, c.checker, c.data_dir))
+    assert c.bounties_dir == REPO_DIR / "bounties" and c.checker == REPO_DIR / "checker" / "check.py"
+
+
+def test_missing_paths_are_named_at_start(tmp_path):
+    from qed1.config import Config
+    from qed1.runner import Agent, RefusedToStart
+    c = Config()
+    c.bounties_dir, c.checker, c.data_dir = tmp_path / "nope", tmp_path / "check.py", tmp_path / "data"
+    with pytest.raises(RefusedToStart) as e:
+        Agent(c, model=lambda *a, **k: None)
+    assert "QED1_BOUNTIES_DIR" in str(e.value) and "QED1_CHECKER" in str(e.value)

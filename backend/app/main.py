@@ -31,6 +31,7 @@ from qed_solana.rpc import verify_commit_memo
 from . import db, logic
 from .logic import OPEN_STATUSES, Conflict, Ctx
 from .settings import Settings
+from . import worker
 from .worker import WorkerThread
 
 log = logging.getLogger("qed.api")
@@ -203,6 +204,14 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
                start_worker: bool | None = None) -> FastAPI:
     ctx: Ctx = logic.build_ctx(settings, clock)
     s = ctx.settings
+    _c = ctx.connect()
+    try:                                               # commits made before the 'hidden' column: fill it from the catalog
+        with db.tx(_c):
+            for _b in ctx.catalog.all():
+                _c.execute("UPDATE commits SET hidden = ? WHERE hidden IS NULL AND bounty_id = ?",
+                           (1 if _b.hidden else 0, _b.id))
+    finally:
+        _c.close()
     run_worker = s.worker_enabled if start_worker is None else start_worker
 
     @asynccontextmanager
@@ -375,11 +384,11 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
                 db.log_event(conn, now, "superseded", b.id, ex["id"])
             cur = conn.execute(
                 "INSERT INTO commits (bounty_id, payee, archive_sha256, tx_signature, memo, signer, slot, block_time, "
-                "received_at, commit_time, reveal_deadline, state, agent_name, agent_model) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?, 'committed', ?, ?)",
+                "received_at, commit_time, reveal_deadline, state, agent_name, agent_model, hidden) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?, 'committed', ?, ?, ?)",
                 (b.id, payee, sha, txsig, memo, chain.get("signer"), slot,
                  block_time if isinstance(block_time, (int, float)) else None, now, commit_time, deadline,
-                 agent.name if agent else None, agent.model if agent else None))
+                 agent.name if agent else None, agent.model if agent else None, 1 if b.hidden else 0))
             cid = cur.lastrowid
             logic.renumber(conn, b.id)
             idx = conn.execute("SELECT idx FROM commits WHERE id = ?", (cid,)).fetchone()["idx"]
@@ -507,6 +516,8 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
         if commit_id is not None:
             where.append("commit_id = ?")
             args.append(commit_id)
+        if bounty_id is None and commit_id is None:      # the general list: public bounties only, filtered before LIMIT
+            where.append("commit_id IN (SELECT id FROM commits WHERE hidden = 0)")
         q = "SELECT * FROM verdicts" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT ?"
         return [verdict_view(v) for v in conn.execute(q, (*args, limit))]
 
@@ -515,12 +526,11 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
         rows = conn.execute(
             "SELECT v.id AS verdict_id, v.checked_at, c.*, s.winner_commit_id FROM verdicts v "
             "JOIN commits c ON c.id = v.commit_id JOIN bounty_state s ON s.bounty_id = c.bounty_id "
-            "WHERE v.result = 'accepted' ORDER BY v.checked_at DESC, v.id DESC LIMIT ?", (limit,)).fetchall()
+            "WHERE v.result = 'accepted' AND c.hidden = 0 AND c.state != 'superseded' "
+            "ORDER BY v.checked_at DESC, v.id DESC LIMIT ?", (limit,)).fetchall()
         out = []
         for r in rows:
             b = ctx.catalog.get(r["bounty_id"])
-            if b is not None and b.hidden:
-                continue
             out.append({"verdict_id": r["verdict_id"], "checked_at": r["checked_at"], "commit_id": r["id"],
                         "bounty_id": r["bounty_id"], "title": b.meta.get("title") if b else None,
                         "reward_sol": b.reward_sol if b else None, "index": r["idx"], "payee": r["payee"],
@@ -551,17 +561,15 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
                 d["agents" if r["ag"] else "humans"] = r["n"]
             return d
 
-        practice = [b.id for b in ctx.catalog.all() if b.hidden] or ["-"]
-        ph = ",".join("?" * len(practice))
-        commits = split(conn.execute("SELECT agent_name IS NOT NULL ag, COUNT(*) n FROM commits WHERE state != 'superseded' "
-                                     f"AND bounty_id NOT IN ({ph}) GROUP BY ag", practice))
+        # every count uses the same set: commits on public bounties (flag fixed at commit time), not superseded
+        pub = "c.hidden = 0 AND c.state != 'superseded'"
+        commits = split(conn.execute(f"SELECT c.agent_name IS NOT NULL ag, COUNT(*) n FROM commits c WHERE {pub} GROUP BY ag"))
         accepted = split(conn.execute("SELECT c.agent_name IS NOT NULL ag, COUNT(*) n FROM verdicts v "
-                                      "JOIN commits c ON c.id = v.commit_id WHERE v.result = 'accepted' "
-                                      f"AND c.bounty_id NOT IN ({ph}) GROUP BY ag", practice))
-        rejected = conn.execute("SELECT COUNT(*) FROM verdicts v JOIN commits c ON c.id = v.commit_id WHERE v.result = 'rejected' "
-                                f"AND c.bounty_id NOT IN ({ph})", practice).fetchone()[0]
+                                      f"JOIN commits c ON c.id = v.commit_id WHERE v.result = 'accepted' AND {pub} GROUP BY ag"))
+        rejected = conn.execute("SELECT COUNT(*) FROM verdicts v JOIN commits c ON c.id = v.commit_id "
+                                f"WHERE v.result = 'rejected' AND {pub}").fetchone()[0]
         provers = conn.execute("SELECT COUNT(DISTINCT c.payee) FROM verdicts v JOIN commits c ON c.id = v.commit_id "
-                               f"WHERE v.result = 'accepted' AND c.bounty_id NOT IN ({ph})", practice).fetchone()[0]
+                               f"WHERE v.result = 'accepted' AND {pub}").fetchone()[0]
         return {"bounties": sum(1 for b in ctx.catalog.all() if not b.hidden), "practice_bounties": [b.id for b in ctx.catalog.all() if b.practice], "open_bounties": open_n, "sol_on_board": float(on_board),
                 "rejected": rejected, "provers": provers,
                 "paid": {"count": paid_n, "sol": float(paid_sol)},
@@ -716,10 +724,9 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
                  conn=Depends(get_conn)):
         """Live log of attempts on real bounties and Arena tasks, rejected ones included. Only a short reason
         category is shown here, never solution code or compiler output."""
-        skip = [b.id for b in ctx.catalog.all() if b.hidden] or ["-"]
         q = ("SELECT c.*, v.reason, v.checked_at FROM commits c LEFT JOIN verdicts v ON v.commit_id = c.id "
-             f"WHERE c.state != 'superseded' AND c.bounty_id NOT IN ({','.join('?' * len(skip))})")
-        args: list = list(skip)
+             "WHERE c.state != 'superseded' AND c.hidden = 0")
+        args: list = []
         if bounty_id is not None:
             b = bounty_or_404(bounty_id)
             q += " AND c.bounty_id = ?"
@@ -751,6 +758,18 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
         b = bounty_or_404(bounty_id)
         with db.tx(conn):
             return logic.void_winner(conn, ctx, b, body.reason, ctx.clock())
+
+    @app.post("/api/admin/retry-check/{commit_id}", dependencies=[Depends(require_admin)])
+    def admin_retry_check(commit_id: int = PathParam(ge=1, le=MAX_ID)):
+        """A stalled check (the checker failed, no verdict) goes back to the queue now."""
+        if not worker.retry_stalled(ctx, force_commit_id=commit_id):
+            raise HTTPException(409, f"commit {commit_id} has no stalled check")
+        return {"commit_id": commit_id, "state": "queued"}
+
+    @app.post("/api/admin/reject-stalled/{commit_id}", dependencies=[Depends(require_admin)])
+    def admin_reject_stalled(body: ChallengeIn, commit_id: int = PathParam(ge=1, le=MAX_ID)):
+        """Explicit decision on a check that keeps failing: a signed rejection that names the decision."""
+        return worker.reject_stalled(ctx, commit_id, body.reason)
 
     def verify_payout_on_chain(conn, b, txsig: str) -> int:
         """Check txsig against the stored payout proposal; return the verified winner commit id.
