@@ -544,3 +544,17 @@ def test_agent_history_survives_line_separators_and_a_half_written_line(make_har
     r = qed.c.get("/api/agent/attempts")
     assert r.status_code == 200, r.text
     assert [e["seq"] for e in r.json()] == [2, 1] and r.json()[1]["plan"] == "a\u2028b"
+
+
+def test_agent_history_skips_a_damaged_line_and_a_half_written_character(make_harness):
+    qed = make_harness()
+    d = qed.ctx.settings.agent_public_dir or (qed.ctx.settings.data_dir / "agent")
+    d.mkdir(parents=True, exist_ok=True)
+    import json as _j
+    good1 = _j.dumps({"seq": 1, "type": "attempt", "bounty": "QED-004", "plan": "доказательство"}, ensure_ascii=False)
+    glued = '{"seq": 2, "ty' + _j.dumps({"seq": 3, "type": "attempt", "bounty": "QED-004"})   # fragment + next line
+    tail = '{"seq": 4, "plan": "ж'.encode("utf-8")[:-1]                                     # cut inside a character
+    (d / "attempts.jsonl").write_bytes((good1 + "\n" + glued + "\n").encode("utf-8") + tail)
+    r = qed.c.get("/api/agent/attempts")
+    assert r.status_code == 200, r.text
+    assert [e["seq"] for e in r.json()] == [1] and r.json()[0]["plan"] == "доказательство"

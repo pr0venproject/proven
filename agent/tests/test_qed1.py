@@ -517,3 +517,26 @@ def test_summary_writes_do_not_collide(tmp_path):
         t.join()
     assert errors == [] and json.loads((tmp_path / "qed1.json").read_text())["i"] == 199
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_public_log_with_a_fragment_is_rebuilt_not_appended_to(tmp_path):
+    from qed1.journal import Journal
+    J = Journal(tmp_path)
+    J.append({"type": "attempt", "bounty": "QED-101", "outcome": "rejected"})
+    with open(tmp_path / "public" / "attempts.jsonl", "ab") as f:   # a public write cut off by a crash
+        f.write(b'{"type": "attem')
+    J.append({"type": "attempt", "bounty": "QED-101", "outcome": "rejected"})
+    lines = (tmp_path / "public" / "attempts.jsonl").read_text(encoding="utf-8").split("\n")
+    assert lines[-1] == "" and [json.loads(l)["seq"] for l in lines[:-1]] == [1, 2]
+
+
+def test_operator_note_keeps_the_agents_state(tmp_path):
+    from qed1.config import Config
+    from qed1.journal import Journal
+    cfg = Config()
+    cfg.data_dir = tmp_path
+    agent = Journal(tmp_path)
+    agent.write_summary(cfg, "working", current={"bounty": "QED-101", "attempt": 3})
+    Journal(tmp_path).write_summary(cfg, None, note="reset QED-104 (operator)", keep_state=True)   # the operator
+    s = json.loads((tmp_path / "public" / "qed1.json").read_text())
+    assert s["state"] == "working" and s["current"]["bounty"] == "QED-101" and "operator" in s["note"]

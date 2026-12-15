@@ -649,14 +649,19 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
             return []
         bid = bounty_or_404(bounty_id).id if bounty_id is not None else None
         out = []
-        data = p.read_text(encoding="utf-8")
-        lines = data.split("\n")                         # LF only: U+2028 inside a string is not a line break
-        if not data.endswith("\n"):
-            lines = lines[:-1]                            # the agent may be writing the last line right now
+        raw = p.read_bytes()
+        raw = raw[:raw.rfind(b"\n") + 1]                 # complete lines only: the agent may be mid-write,
+        lines = raw.decode("utf-8", errors="replace").split("\n")   # even mid-character; LF only, never splitlines
         for line in reversed(lines):
             if not line.strip():
                 continue
-            e = json.loads(line)
+            try:
+                e = json.loads(line)
+            except ValueError:                            # a damaged line (an interrupted write): skip, never a 500
+                log.warning("agent journal: skipping a line that is not JSON (%s bytes)", len(line))
+                continue
+            if not isinstance(e, dict):
+                continue
             if before is not None and e.get("seq", 0) >= before:
                 continue
             if bid is not None and e.get("bounty") != bid:

@@ -61,6 +61,19 @@ def _atomic_write(path: Path, data: bytes):
         raise
 
 
+def _ends_cleanly(path: Path) -> bool:
+    """True if the file is missing, empty, or ends with a line feed."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                return True
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) == b"\n"
+    except FileNotFoundError:
+        return True
+
+
 def jsonl(e: dict) -> str:
     """One JSONL line. U+2028/U+2029 are escaped: they are valid inside JSON strings, but many line readers
     (Python's str.splitlines among them) treat them as line breaks."""
@@ -150,16 +163,23 @@ class Journal:
         self._read_bytes += len(line)
         self.entries.append(e)
         self.head = e["hash"]
-        with open(self.pub / "attempts.jsonl", "a", encoding="utf-8") as f:
-            f.write(jsonl(self.redact(e)))
+        pub = self.pub / "attempts.jsonl"
+        if _ends_cleanly(pub):
+            with open(pub, "a", encoding="utf-8") as f:
+                f.write(jsonl(self.redact(e)))
+        else:                                             # an interrupted write left a fragment: never append to it
+            self._rebuild_public_log()
         return e
+
+    def _rebuild_public_log(self) -> None:
+        data = "".join(jsonl(self.redact(e)) for e in self.entries)
+        _atomic_write(self.pub / "attempts.jsonl", data.encode("utf-8"))
 
     def rewrite_public_log(self):
         lock = self._locked()
         try:
             self.refresh()
-            data = "".join(jsonl(self.redact(e)) for e in self.entries)
-            _atomic_write(self.pub / "attempts.jsonl", data.encode("utf-8"))
+            self._rebuild_public_log()
         finally:
             lock.close()
 
@@ -233,7 +253,23 @@ class Journal:
 
     # ----------------------------------------------------------- public summary
 
-    def write_summary(self, cfg, state: str, current: dict | None = None, note: str | None = None, titles=None):
+    def write_summary(self, cfg, state: str | None, current: dict | None = None, note: str | None = None, titles=None,
+                      keep_state: bool = False):
+        """keep_state: the operator's commands add a note but leave the agent's own state and current task
+        as the agent last wrote them, so a command never makes a working agent look idle."""
+        lock = self._locked()                             # one writer at a time, always from the latest journal
+        try:
+            if keep_state:
+                try:
+                    prev = json.loads((self.pub / "qed1.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    prev = {}
+                state, current = prev.get("state") or state or "idle", prev.get("current")
+            return self._write_summary(cfg, state or "idle", current, note, titles)
+        finally:
+            lock.close()
+
+    def _write_summary(self, cfg, state: str, current, note, titles):
         self.refresh()                                    # entries the operator may have added
         titles = titles or {}
         att = self.attempts()

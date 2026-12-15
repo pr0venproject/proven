@@ -144,6 +144,10 @@ class Agent:
         self.cfg, self.model, self.clock, self.sleep = cfg, model, clock, sleep
         self.chk = lean.load_checker(cfg.checker)
         self.journal = journal or Journal(cfg.data_dir, clock=clock)
+        try:
+            self.journal.rewrite_public_log()             # heal a public log damaged by an earlier crash
+        except OSError:
+            pass
         self.stop = False
 
     # ----------------------------------------------------------- catalog
@@ -211,6 +215,7 @@ class Agent:
         return True, "ok"
 
     def summary(self, state, current=None, note=None):
+        self._shown = (state, current, note)              # the agent's own state: the heartbeat repeats this,
         return self.journal.write_summary(self.cfg, state, current=current, note=note, titles=self.titles())
 
     # ----------------------------------------------------------- one bounty
@@ -366,7 +371,6 @@ class Agent:
         end = self.clock() + s
         while not self.stop and self.clock() < end:
             self.sleep(min(60, max(0.0, end - self.clock())))
-            if not self.stop:
-                self.journal.write_summary(self.cfg, json.load(open(self.cfg.public_dir / "qed1.json"))["state"],
-                                           note=json.load(open(self.cfg.public_dir / "qed1.json")).get("note"),
-                                           titles=self.titles())
+            if not self.stop:                             # not whatever another process last wrote to the file
+                state, current, note = getattr(self, "_shown", ("idle", None, None))
+                self.journal.write_summary(self.cfg, state, current=current, note=note, titles=self.titles())

@@ -51,7 +51,7 @@ def main(argv=None):
                 print(f"{bid} is {st}; reset only applies after QED-1 gave up")
                 return 1
             J.append({"type": "reset", "bounty": bid})
-        J.write_summary(cfg, "idle", note=f"{cmd} {bid}")
+        J.write_summary(cfg, None, note=f"{cmd} {bid} (operator)", keep_state=True)
         print(f"{cmd}: {bid}")
         return 0
     agent = Agent(cfg)
