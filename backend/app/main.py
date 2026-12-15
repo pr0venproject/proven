@@ -338,6 +338,11 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
             reason = str(chain.get("reason") or "unknown reason")
             if reason.startswith(("rpc_error", "internal_error")):
                 raise chain_unavailable(f"Solana RPC unavailable, try again: {reason}")
+            if reason.startswith("tx_not_found"):
+                # usually not finalized yet: waiting for the chain must not use up the hourly limit
+                conn.execute("DELETE FROM rate_events WHERE rowid = ?", (rate_id,))
+                raise HTTPException(422, f"commit transaction not verified: {reason} "
+                                         "(not finalized yet? try again in about 30 seconds)")
             raise HTTPException(422, f"commit transaction not verified: {reason}")
         slot = chain.get("slot")
         slot = slot if isinstance(slot, int) and not isinstance(slot, bool) and slot >= 0 else MAX_ID

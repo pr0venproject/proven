@@ -119,6 +119,22 @@ def test_rate_limit_per_payee(make_harness):
     qed.commit(sha=qed.sha(b"z2"), payee=payee)
 
 
+def test_waiting_for_finalization_does_not_use_up_the_rate_limit(make_harness, monkeypatch):
+    import app.main as main
+    qed = make_harness(commit_rate_per_hour=3)
+    payee = qed.pubkey()
+    monkeypatch.setattr(main, "verify_commit_memo", lambda *a, **k: {
+        "ok": False, "reason": "tx_not_found: not at finalized yet", "signer": None, "slot": None, "block_time": None})
+    for _ in range(5):                                   # polling before the transaction is finalized
+        r = qed.commit(sha=qed.sha(b"p"), payee=payee, expect=422)
+        assert "not finalized yet" in r["detail"]
+    monkeypatch.setattr(main, "verify_commit_memo", lambda *a, **k: {
+        "ok": False, "reason": "memo_mismatch: wrong text", "signer": None, "slot": None, "block_time": None})
+    for _ in range(3):                                   # real mistakes still count
+        qed.commit(sha=qed.sha(b"p"), payee=payee, expect=422)
+    assert qed.commit(sha=qed.sha(b"p"), payee=payee, expect=429)["detail"].startswith("rate limit")
+
+
 def test_earlier_slot_wins_index_and_archive(qed, monkeypatch):
     """Index follows on-chain slot; a squatter who copies a memo's sha and registers first loses it."""
     import app.main as main
