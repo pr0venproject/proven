@@ -75,6 +75,9 @@ class Config:
         c.temperature = _f("QED1_TEMPERATURE", c.temperature)
         c.reasoning_effort = os.environ.get("QED1_REASONING_EFFORT") or None
         c.max_tokens = _i("QED1_MAX_TOKENS", c.max_tokens)
+        # the answer is not streamed: the request waits for the whole generation, thinking included, so the
+        # timeout must cover max_tokens even at a slow 80 tokens/s, or a long attempt is cut off (and still billed)
+        c.request_timeout_s = _f("QED1_REQUEST_TIMEOUT_S", max(c.request_timeout_s, c.max_tokens / 80))
         c.max_attempts = _i("QED1_MAX_ATTEMPTS", c.max_attempts)
         c.budget_day_usd = _f("QED1_BUDGET_DAY_USD", c.budget_day_usd)
         c.head_start_h = _f("QED1_HEAD_START_H", c.head_start_h)

@@ -458,3 +458,15 @@ def test_operator_commands_do_not_break_the_chain(tmp_path):
     assert any(e["type"] == "reset" for e in agent.entries)      # the agent sees the operator's entry
     operator.rewrite_public_log()
     assert len((tmp_path / "public" / "attempts.jsonl").read_text().splitlines()) == 3
+
+
+def test_model_timeout_covers_a_long_answer(monkeypatch):
+    """The answer is not streamed, so the request must wait long enough for max_tokens of output."""
+    from qed1.config import Config
+    for k in ("QED1_MAX_TOKENS", "QED1_REQUEST_TIMEOUT_S"):
+        monkeypatch.delenv(k, raising=False)
+    assert Config.from_env().request_timeout_s >= 300
+    monkeypatch.setenv("QED1_MAX_TOKENS", "60000")
+    assert Config.from_env().request_timeout_s >= 60000 / 80
+    monkeypatch.setenv("QED1_REQUEST_TIMEOUT_S", "900")
+    assert Config.from_env().request_timeout_s == 900
