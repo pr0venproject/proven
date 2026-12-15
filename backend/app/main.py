@@ -484,11 +484,13 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
     def list_commits(bounty_id: str | None = Query(default=None, max_length=64),
                      payee: str | None = Query(default=None, max_length=64),
                      limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0),
-                     conn=Depends(get_conn)):
+                     include_test: int = Query(default=0, ge=0, le=1), conn=Depends(get_conn)):
         where, args = [], []
         if bounty_id is not None:
             where.append("c.bounty_id = ?")
             args.append(bounty_or_404(bounty_id).id)
+        elif not include_test:                         # the general list: practice/test commits left out, before LIMIT
+            where.append("c.hidden = 0")
         if payee is not None:
             where.append("c.payee = ?")
             args.append(payee)

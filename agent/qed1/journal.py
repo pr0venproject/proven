@@ -4,12 +4,17 @@ data/attempts.jsonl          private, full entries (including the code of every 
 data/public/attempts.jsonl   the same entries, redacted: code of a proof that is not revealed yet is removed
 data/public/qed1.json        summary for the QED-1 page (status, counters, per-bounty table, latest entries)
 
-Chain: hash = sha256(prev_hash + canonical JSON of the entry without `code` and `hash`).
-Code is covered through `code_sha256`, so a redacted entry still verifies, and once the
-code is published anyone can check it against the hash that was public all along.
+Chain: hash = sha256(prev_hash + canonical JSON of the entry without `code`, `code_hidden` and `hash`).
+Code is covered through `code_sha256`, so a redacted entry still verifies (`code_hidden` is only the
+public marker that replaces the code until reveal), and once the code is published anyone can check
+it against the hash that was public all along.
+
+Several processes write it (the running agent, and the operator's `reveal` / `reset` commands), so
+every write takes a file lock and first re-reads any lines another process appended.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -21,6 +26,8 @@ GENESIS = "0" * 64
 PUBLIC_RECENT = 80
 # kept in the private journal only: never published, not part of the hash chain
 PRIVATE = ("model", "provider")
+# never part of the hash: the code itself (covered by code_sha256), the public "code_hidden" marker, the hash
+UNHASHED = ("code", "code_hidden", "hash")
 
 
 def canonical(d: dict) -> bytes:
@@ -28,7 +35,7 @@ def canonical(d: dict) -> bytes:
 
 
 def entry_hash(prev: str, e: dict) -> str:
-    body = {k: v for k, v in e.items() if k not in ("code", "hash") + PRIVATE}
+    body = {k: v for k, v in e.items() if k not in UNHASHED + PRIVATE}
     return hashlib.sha256(prev.encode() + canonical(body)).hexdigest()
 
 
@@ -49,17 +56,48 @@ class Journal:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.pub.mkdir(parents=True, exist_ok=True)
         self.path = self.dir / "attempts.jsonl"
+        self.lock_path = self.dir / "attempts.lock"
         self.clock = clock
         self.entries: list[dict] = []
-        if self.path.exists():
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    self.entries.append(json.loads(line))
+        self._read_bytes = 0
+        self.head = GENESIS
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Pick up entries another process appended since we last read (complete lines only)."""
+        try:
+            size = self.path.stat().st_size
+        except FileNotFoundError:
+            return
+        if size <= self._read_bytes:
+            return
+        with open(self.path, "rb") as f:
+            f.seek(self._read_bytes)
+            chunk = f.read(size - self._read_bytes)
+        end = chunk.rfind(b"\n") + 1                     # a line still being written is read next time
+        for line in chunk[:end].decode("utf-8").splitlines():
+            if line.strip():
+                self.entries.append(json.loads(line))
+        self._read_bytes += end
         self.head = self.entries[-1]["hash"] if self.entries else GENESIS
+
+    def _locked(self):
+        # read-only is enough for flock, so the lock works whichever user (agent or root operator) made the file
+        fd = os.open(self.lock_path, os.O_RDONLY | os.O_CREAT, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return os.fdopen(fd)
 
     # ----------------------------------------------------------- writing
 
     def append(self, e: dict) -> dict:
+        lock = self._locked()
+        try:
+            self.refresh()
+            return self._append(e)
+        finally:
+            lock.close()                                  # closing releases the lock
+
+    def _append(self, e: dict) -> dict:
         e = dict(e)
         e["seq"] = len(self.entries) + 1
         e["ts"] = iso(self.clock())
@@ -67,10 +105,12 @@ class Journal:
         if "code" in e and e["code"] is not None:
             e["code_sha256"] = hashlib.sha256(e["code"].encode("utf-8")).hexdigest()
         e["hash"] = entry_hash(self.head, e)
-        with open(self.path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+        line = (json.dumps(e, ensure_ascii=False) + "\n").encode("utf-8")
+        with open(self.path, "ab") as f:
+            f.write(line)
             f.flush()
             os.fsync(f.fileno())
+        self._read_bytes += len(line)
         self.entries.append(e)
         self.head = e["hash"]
         with open(self.pub / "attempts.jsonl", "a", encoding="utf-8") as f:
@@ -78,8 +118,13 @@ class Journal:
         return e
 
     def rewrite_public_log(self):
-        data = "".join(json.dumps(self.redact(e), ensure_ascii=False) + "\n" for e in self.entries)
-        _atomic_write(self.pub / "attempts.jsonl", data.encode("utf-8"))
+        lock = self._locked()
+        try:
+            self.refresh()
+            data = "".join(json.dumps(self.redact(e), ensure_ascii=False) + "\n" for e in self.entries)
+            _atomic_write(self.pub / "attempts.jsonl", data.encode("utf-8"))
+        finally:
+            lock.close()
 
     # ----------------------------------------------------------- reading
 
@@ -108,14 +153,17 @@ class Journal:
         return True, f"{len(self.entries)} entries, head {prev[:16]}"
 
     def attempts(self, bounty: str | None = None) -> list[dict]:
+        self.refresh()                                    # entries the operator may have added
         return [e for e in self.entries if e.get("type") == "attempt" and (bounty is None or e["bounty"] == bounty)]
 
     def spent_since(self, since_ts: float) -> float:
+        self.refresh()                                    # entries the operator may have added
         cut = iso(since_ts)
         return sum(e.get("cost_usd") or 0 for e in self.entries if e["ts"] >= cut and e.get("cost_usd"))
 
     def bounty_state(self, bounty: str) -> str:
         """waiting / trying / proved / gave-up / revealed"""
+        self.refresh()                                    # entries the operator may have added
         st = "waiting"
         for e in self.entries:
             if e.get("bounty") != bounty:
@@ -136,6 +184,7 @@ class Journal:
         return st
 
     def attempts_since_reset(self, bounty: str) -> int:
+        self.refresh()                                    # entries the operator may have added
         n = 0
         for e in self.entries:
             if e.get("bounty") == bounty:
@@ -148,6 +197,7 @@ class Journal:
     # ----------------------------------------------------------- public summary
 
     def write_summary(self, cfg, state: str, current: dict | None = None, note: str | None = None, titles=None):
+        self.refresh()                                    # entries the operator may have added
         titles = titles or {}
         att = self.attempts()
         real = [e for e in att if not e.get("practice")]
@@ -192,7 +242,7 @@ class Journal:
             "bounties": sorted(per.values(), key=lambda p: p["last_ts"], reverse=True),
             "recent": [self.redact(e) for e in self.entries[-PUBLIC_RECENT:]][::-1],
             "chain": {"length": len(self.entries), "head": self.head, "genesis": GENESIS,
-                      "rule": "hash = sha256(prev + canonical(entry minus code and hash)); "
+                      "rule": "hash = sha256(prev + canonical(entry minus code, code_hidden and hash)); "
                               "canonical = json sort_keys, separators (',',':'), utf-8"},
         }
         _atomic_write(self.pub / "qed1.json", json.dumps(summary, ensure_ascii=False, indent=1).encode("utf-8"))

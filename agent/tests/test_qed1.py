@@ -427,3 +427,34 @@ def test_missing_paths_are_named_at_start(tmp_path):
     with pytest.raises(RefusedToStart) as e:
         Agent(c, model=lambda *a, **k: None)
     assert "QED1_BOUNTIES_DIR" in str(e.value) and "QED1_CHECKER" in str(e.value)
+
+
+def test_public_journal_recomputes_with_a_hidden_proof(tmp_path):
+    """Anyone can recompute the published chain, also while a proof's code is still hidden."""
+    from qed1.journal import Journal, entry_hash, GENESIS
+    J = Journal(tmp_path)
+    J.append({"type": "attempt", "bounty": "QED-101", "outcome": "rejected", "code": "theorem x : True := trivial"})
+    J.append({"type": "attempt", "bounty": "QED-101", "outcome": "proved", "code": "secret proof",
+              "archive_sha256": "ab" * 32})
+    pub = [json.loads(l) for l in (tmp_path / "public" / "attempts.jsonl").read_text().splitlines()]
+    assert pub[1].get("code_hidden") == "until reveal" and "code" not in pub[1]
+    prev = GENESIS
+    for e in pub:
+        assert e["prev"] == prev and entry_hash(prev, e) == e["hash"]
+        prev = e["hash"]
+
+
+def test_operator_commands_do_not_break_the_chain(tmp_path):
+    """The running agent and the operator's reveal/reset write the same journal from two processes."""
+    from qed1.journal import Journal
+    agent = Journal(tmp_path)
+    agent.append({"type": "attempt", "bounty": "QED-101", "outcome": "gave-up"})
+    operator = Journal(tmp_path)                          # e.g. `python3 -m qed1 reset QED-101`
+    operator.append({"type": "reset", "bounty": "QED-101"})
+    agent.append({"type": "attempt", "bounty": "QED-101", "outcome": "rejected"})
+    ok, msg = Journal(tmp_path).verify()
+    assert ok, msg
+    assert [e["seq"] for e in agent.entries] == [1, 2, 3]
+    assert any(e["type"] == "reset" for e in agent.entries)      # the agent sees the operator's entry
+    operator.rewrite_public_log()
+    assert len((tmp_path / "public" / "attempts.jsonl").read_text().splitlines()) == 3

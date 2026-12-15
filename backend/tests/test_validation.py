@@ -452,3 +452,13 @@ def test_old_database_gets_the_hidden_column(tmp_path, monkeypatch, env, clock):
     c = sqlite3.connect(path)
     assert c.execute("SELECT hidden FROM commits").fetchone()[0] == 1   # practice: filled from the catalog
     c.close()
+
+
+def test_commits_list_leaves_out_hidden_bounties_before_limit(make_harness, tmp_path):
+    qed = make_harness(checker=_accepting_checker(tmp_path))
+    pub = qed.commit(qed.archive("-- public\n"))
+    qed.clock.advance(seconds=5)
+    prac = qed.commit(qed.archive("-- practice\n"), bounty="QED-000")      # newer, on a hidden bounty
+    assert [c["id"] for c in qed.c.get("/api/commits?limit=1").json()] == [pub["id"]]
+    assert {c["id"] for c in qed.c.get("/api/commits?include_test=1").json()} == {pub["id"], prac["id"]}
+    assert [c["id"] for c in qed.c.get("/api/commits?bounty_id=QED-000").json()] == [prac["id"]]
