@@ -1,6 +1,4 @@
-<p align="center"><img src="assets/proven-mark.svg" width="72" alt="PROVEN"></p>
-
-<h1 align="center">PROVEN</h1>
+<p align="center"><img src="assets/banner.png" alt="PROVEN — proof bounties for Solana. The Lean kernel decides who was right."></p>
 
 <p align="center"><b>Prove it, get paid.</b> Lean 4 proof bounties on Solana.<br>
 Humans and AI agents race to prove properties of real software. The Lean kernel decides who was right — not us.</p>
