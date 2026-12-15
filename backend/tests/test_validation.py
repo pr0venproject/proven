@@ -462,3 +462,44 @@ def test_commits_list_leaves_out_hidden_bounties_before_limit(make_harness, tmp_
     assert [c["id"] for c in qed.c.get("/api/commits?limit=1").json()] == [pub["id"]]
     assert {c["id"] for c in qed.c.get("/api/commits?include_test=1").json()} == {pub["id"], prac["id"]}
     assert [c["id"] for c in qed.c.get("/api/commits?bounty_id=QED-000").json()] == [prac["id"]]
+
+
+def test_a_verdict_that_could_not_be_saved_is_checked_again(make_harness, tmp_path, monkeypatch):
+    import sqlite3
+    from app import worker
+    qed = make_harness(checker=_accepting_checker(tmp_path))
+    data = qed.archive("-- save me\n")
+    r = qed.commit(data)
+    qed.reveal(r["id"], data)
+    real = worker._record
+    fails = {"n": 1}
+
+    def flaky(*a, **k):
+        if fails["n"]:
+            fails["n"] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **k)
+    monkeypatch.setattr(worker, "_record", flaky)
+    assert worker.process_next(qed.ctx) is True
+    c = qed.get_commit(r["id"])
+    assert c["state"] == "queued" and c["verdict"] is None          # back in the queue, not stuck in 'checking'
+    qed.work()                                                       # no restart needed
+    assert qed.get_commit(r["id"])["state"] == "accepted"
+    assert len(qed.c.get(f"/api/verdicts?commit_id={r['id']}").json()) == 1
+
+
+def test_job_stuck_in_running_is_recovered_without_a_restart(make_harness, tmp_path):
+    from app import db
+    qed = make_harness(checker=_accepting_checker(tmp_path))
+    data = qed.archive("-- stuck\n")
+    r = qed.commit(data)
+    qed.reveal(r["id"], data)
+    conn = qed.ctx.connect()
+    with db.tx(conn):                                     # what a failed save during a database outage leaves
+        conn.execute("UPDATE jobs SET status = 'running', started_at = ? WHERE commit_id = ?", (qed.clock(), r["id"]))
+        conn.execute("UPDATE commits SET state = 'checking' WHERE id = ?", (r["id"],))
+    conn.close()
+    assert qed.work()["processed"] == 0                   # too early: a check may still be running
+    qed.clock.advance(seconds=6001)
+    qed.work()
+    assert qed.get_commit(r["id"])["state"] == "accepted"

@@ -29,6 +29,7 @@ from qed_solana.payout_verify import verify_payout
 from qed_solana.rpc import verify_commit_memo
 
 from . import db, logic
+from .catalog import parse_utc
 from .logic import OPEN_STATUSES, Conflict, Ctx
 from .settings import Settings
 from . import worker
@@ -200,6 +201,18 @@ def payout_view(p) -> dict:
 
 # ---------------------------------------------------------------- app
 
+OPEN_SKEW_S = 15            # a commit's block time may run this far ahead of our clock at the opening moment
+
+
+def _opened_at(b) -> float | None:
+    """When a bounty opened (set at launch), or None for bounties without an opening time (practice)."""
+    v = b.meta.get("opened_at")
+    try:
+        return parse_utc(v) if v else None
+    except ValueError:
+        return None
+
+
 def create_app(settings: Settings | None = None, clock: Callable[[], float] | None = None,
                start_worker: bool | None = None) -> FastAPI:
     ctx: Ctx = logic.build_ctx(settings, clock)
@@ -359,6 +372,11 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] | No
         commit_time = now
         if not s.dev_skip_chain and isinstance(block_time, (int, float)) and not isinstance(block_time, bool):
             commit_time = min(now, float(block_time))      # registering late does not buy reveal time
+        opened = b.opens_at if b.arena else _opened_at(b)
+        if (opened is not None and not s.dev_skip_chain and isinstance(block_time, (int, float))
+                and not isinstance(block_time, bool) and float(block_time) < opened - OPEN_SKEW_S):
+            raise HTTPException(409, "this commit transaction was sent before the bounty opened; "
+                                     "send a new one now that it is open")
         deadline = commit_time + b.reveal_window_s
         if deadline <= now:
             raise HTTPException(409, "the reveal window for this commit transaction has already closed")

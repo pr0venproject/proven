@@ -458,20 +458,22 @@ def cmd_get(args, api: Api, out):
     bid = normalize_bounty_id(args.bounty)
     data = api.get_bytes(f"/api/bounties/{bid}/Bounty.lean")
     path = args.output
-    if os.path.exists(path) and not args.force:
-        with open(path, "rb") as f:
-            if f.read() != data:
-                raise QedError(f"{path} exists and differs; use --force to overwrite")
-    with open(path, "wb") as f:
-        f.write(data)
     sha = sha256_bytes(data)
-    print(f"saved {path} ({len(data)} bytes, sha256 {sha})", file=out)
     try:
         expected = api.get_json(f"/api/bounties/{bid}").get("statement_sha256")
     except (QedError, AttributeError):
         expected = None
-    if expected and expected != sha:
-        raise QedError(f"statement sha256 mismatch: bounty says {expected}, file is {sha}")
+    if expected and expected != sha:                   # checked before anything on disk is touched
+        raise QedError(f"statement sha256 mismatch: bounty says {expected}, download is {sha}; nothing was written")
+    if os.path.exists(path) and not args.force:
+        with open(path, "rb") as f:
+            if f.read() != data:
+                raise QedError(f"{path} exists and differs; use --force to overwrite")
+    tmp = f"{path}.part"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)                              # the old file is replaced in one step, never half-written
+    print(f"saved {path} ({len(data)} bytes, sha256 {sha})", file=out)
     if expected:
         print("matches the bounty's statement_sha256", file=out)
     return 0
@@ -522,6 +524,14 @@ def cmd_check(args, api: Api, out):
     with tempfile.TemporaryDirectory(prefix="qed-check-") as tmp:
         bdir = args.bounty_dir or _local_bounty_dir(bid)
         source = "local" if bdir else "downloaded"
+        if args.bounty_dir:
+            try:
+                with open(os.path.join(bdir, "bounty.json"), encoding="utf-8") as f:
+                    got = json.load(f).get("id")
+            except (OSError, ValueError, AttributeError) as e:
+                raise QedError(f"{bdir}: no readable bounty.json ({e})")
+            if got != bid:
+                raise QedError(f"{bdir} is the folder of {got}, not {bid}")
         if not bdir:                                   # not in this clone: fetch the published statement
             bdir = os.path.join(tmp, "bounty")
             os.mkdir(bdir)
@@ -552,6 +562,8 @@ def cmd_check(args, api: Api, out):
             tail = (proc.stderr or b"").decode(errors="replace").strip()[-400:]
             raise QedError(f"the checker gave no verdict (exit {proc.returncode}){': ' + tail if tail else ''}")
 
+    if v.get("bounty") not in (None, bid):
+        raise QedError(f"the checker answered for {v.get('bounty')}, not {bid}")
     secs = v.get("seconds")
     took = f" ({secs} s)" if secs is not None else ""
     if args.json:

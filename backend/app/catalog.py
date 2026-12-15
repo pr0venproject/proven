@@ -31,6 +31,7 @@ SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}", re.ASCII)
 ARENA_STATUS = "arena"
 TEST_REWARD_CAP_SOL = Decimal("0.01")      # a hidden test bounty only ever moves a tiny amount
 UNPUBLISHED_STATUSES = {"awaiting-measurement", "review", "arena-draft"}
+CHECKER_TIME_LIMIT_S = 3600   # checker/check.py TIME_LIMIT: the only build limit the checker applies
 CLOSED_CATALOG_STATUSES = {"closed", "retired", "withdrawn", "draft"} | UNPUBLISHED_STATUSES
 
 PUBLIC_FIELDS = ("id", "slug", "title", "level", "reward_sol", "summary", "kind", "lean",
@@ -189,6 +190,10 @@ class Catalog:
                         raise ValueError("a test bounty is not a practice bounty")
                     if Decimal(str(meta.get("reward_sol") or 0)) > TEST_REWARD_CAP_SOL:
                         raise ValueError(f"a hidden test bounty pays at most {TEST_REWARD_CAP_SOL} SOL")
+                tl = (meta.get("rules") or {}).get("time_limit_s", CHECKER_TIME_LIMIT_S)
+                if tl != CHECKER_TIME_LIMIT_S:
+                    raise ValueError(f"rules.time_limit_s must be {CHECKER_TIME_LIMIT_S}: the checker's build limit "
+                                     f"is fixed (checker/check.py TIME_LIMIT), got {tl!r}")
                 ok = hashlib.sha256(raw).hexdigest() == meta.get("statement_sha256")
                 if not ok:
                     log.warning("%s: Bounty.lean does not match statement_sha256", bid)

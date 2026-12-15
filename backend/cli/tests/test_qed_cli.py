@@ -384,3 +384,29 @@ def test_check_json_stdout_is_one_json_object(tmp_path, monkeypatch, api, result
     assert "warning:" in err and "checking 1 file(s)" in err   # diagnostics went to stderr
     c, out, err = run(["check", "QED-004", str(d), "--checker", chk])
     assert "checking 1 file(s)" in out and "warning:" in out     # the normal mode still prints its steps
+
+
+def test_get_force_keeps_the_old_file_when_the_hash_is_wrong(api, tmp_path, monkeypatch):
+    target = tmp_path / "Bounty.lean"
+    target.write_bytes(b"my earlier copy")
+    monkeypatch.setitem(fake_api.BOUNTY, "statement_sha256", "00" * 32)     # the server's hash disagrees
+    code, out, err = run(["get", "QED-004", "-o", str(target), "--force"])
+    assert code == 1 and "mismatch" in err and "nothing was written" in err
+    assert target.read_bytes() == b"my earlier copy" and not (tmp_path / "Bounty.lean.part").exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the checker sandbox is Linux-only")
+def test_check_refuses_another_bountys_folder_or_verdict(proof_dir, tmp_path, monkeypatch, api):
+    _fake_lean(tmp_path, monkeypatch)
+    other = tmp_path / "practice-copy"
+    other.mkdir()
+    (other / "bounty.json").write_text(json.dumps({"id": "QED-000", "statement_sha256": "x"}))
+    (other / "Bounty.lean").write_text("namespace Bounty\nend Bounty\n")
+    chk = _verdict_checker(tmp_path, "accepted")
+    c, out, err = run(["check", "QED-004", str(proof_dir), "--checker", chk, "--bounty-dir", str(other)])
+    assert c == 1 and "folder of QED-000, not QED-004" in err and "ACCEPTED" not in out
+    p = tmp_path / "wrong_answer.py"                      # a checker that answers for another bounty
+    p.write_bytes(b"import json, sys\njson.dump({'bounty': 'QED-000', 'result': 'accepted', 'axioms': []}, "
+                  b"open(sys.argv[sys.argv.index('--json') + 1], 'w'))\n")
+    c, out, err = run(["check", "QED-004", str(proof_dir), "--checker", str(p)])
+    assert c == 1 and "answered for QED-000, not QED-004" in err and "ACCEPTED" not in out

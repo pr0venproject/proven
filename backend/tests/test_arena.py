@@ -142,3 +142,26 @@ def test_hidden_test_round_takes_commits_but_stays_out_of_public_views(make_harn
     lb = qed.c.get("/api/arena/leaderboard").json()
     assert lb["players"] == [] and lb["models"] == []
     assert qed.c.get("/api/arena?include_test=1").json()["rounds"][0]["tasks"][0]["places"][0]["points"] == 10
+
+
+def test_commit_sent_before_the_round_opened_does_not_count(make_harness, tmp_path, monkeypatch):
+    """The round must be open when the commit transaction lands on chain, not only when it is registered."""
+    import app.main as main
+    _arena(tmp_path, monkeypatch)
+    qed = make_harness(dev_skip_chain=False)
+    qed.clock.advance(seconds=3600 + 120)                 # the round is open now
+    def chain(block_time):
+        return lambda *a, **k: {"ok": True, "reason": None, "signer": None, "slot": 5, "block_time": block_time}
+    monkeypatch.setattr(main, "verify_commit_memo", chain(T0 + 3600 - 60))   # sent a minute before opening
+    r = qed.commit(qed.sorry(), bounty="QED-104", expect=409)
+    assert "before the bounty opened" in r["detail"]
+    monkeypatch.setattr(main, "verify_commit_memo", chain(T0 + 3600 - 5))    # within the clock tolerance
+    qed.commit(qed.sorry(), bounty="QED-104")
+    monkeypatch.setattr(main, "verify_commit_memo", chain(T0 + 3600 + 60))   # after opening
+    qed.commit(qed.archive("-- another\n"), bounty="QED-104")
+
+
+def test_catalog_refuses_a_time_limit_the_checker_does_not_apply(make_harness, tmp_path, monkeypatch):
+    _arena(tmp_path, monkeypatch, extra={"rules": {"time_limit_s": 60}})
+    qed = make_harness()
+    assert qed.c.get("/api/bounties/QED-104").status_code == 404     # skipped, with a log line saying why

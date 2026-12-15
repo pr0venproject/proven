@@ -191,8 +191,46 @@ def process_next(ctx: Ctx) -> bool:
                           "waits for an admin" if isinstance(e, CheckerTimeout)
                           else f"retry in {int(ctx.settings.stall_retry_s)}s", e)
             return True
-        _record(conn, ctx, job, commit, b, verdict)
+        try:
+            _record(conn, ctx, job, commit, b, verdict)
+        except Exception:
+            # e.g. the database was locked or the disk full: the transaction rolled back, nothing was saved.
+            # Put the job back so the check runs again; if even that fails, requeue_orphaned picks it up later.
+            log.exception("job %s: could not save the verdict, back to the queue", job["id"])
+            _release(conn, job, commit)
         return True
+    finally:
+        conn.close()
+
+
+def _release(conn, job, commit) -> None:
+    try:
+        with db.tx(conn):
+            if conn.execute("SELECT 1 FROM verdicts WHERE commit_id = ?", (commit["id"],)).fetchone():
+                return                                   # it was saved after all
+            conn.execute("UPDATE jobs SET status = 'queued' WHERE id = ? AND status = 'running'", (job["id"],))
+            conn.execute("UPDATE commits SET state = 'queued' WHERE id = ? AND state = 'checking'", (commit["id"],))
+    except Exception:
+        log.exception("job %s: could not put it back in the queue now; it will be recovered later", job["id"])
+
+
+def requeue_orphaned(ctx: Ctx) -> int:
+    """Jobs left 'running' longer than any check can last (a verdict that could not be saved, a database
+    outage) go back to the queue while the service keeps running. Call between jobs, from the one worker."""
+    limit = (ctx.settings.check_timeout_s or 3600 + 1800) + 600
+    conn = ctx.connect()
+    try:
+        now = ctx.clock()
+        with db.tx(conn):
+            rows = conn.execute("SELECT j.id, j.commit_id FROM jobs j WHERE j.status = 'running' AND j.started_at <= ? "
+                                "AND NOT EXISTS (SELECT 1 FROM verdicts v WHERE v.commit_id = j.commit_id)",
+                                (now - limit,)).fetchall()
+            for r in rows:
+                conn.execute("UPDATE jobs SET status = 'queued' WHERE id = ?", (r["id"],))
+                conn.execute("UPDATE commits SET state = 'queued' WHERE id = ? AND state = 'checking'", (r["commit_id"],))
+            if rows:
+                log.warning("requeued %s job(s) stuck in 'running'", len(rows))
+            return len(rows)
     finally:
         conn.close()
 
@@ -268,7 +306,12 @@ def reject_stalled(ctx: Ctx, commit_id: int, reason: str) -> dict:
             job = conn.execute("SELECT * FROM jobs WHERE commit_id = ? ORDER BY id DESC LIMIT 1", (commit_id,)).fetchone()
         commit = conn.execute("SELECT * FROM commits WHERE id = ?", (commit_id,)).fetchone()
         verdict = _server_verdict(b, commit["archive_sha256"], f"admin decision after checker failures: {reason[:300]}", None)
-        _record(conn, ctx, job, commit, b, verdict)
+        try:
+            _record(conn, ctx, job, commit, b, verdict)
+        except Exception:
+            with db.tx(conn):                              # not saved: it stays a stalled check
+                conn.execute("UPDATE commits SET state = 'stalled' WHERE id = ? AND state = 'checking'", (commit_id,))
+            raise
         return {"commit_id": commit_id, "state": "rejected"}
     finally:
         conn.close()
@@ -276,6 +319,7 @@ def reject_stalled(ctx: Ctx, commit_id: int, reason: str) -> dict:
 
 def run_once(ctx: Ctx) -> dict:
     """Drain the queue (FIFO, one at a time), then advance time-based states."""
+    requeue_orphaned(ctx)
     retried = retry_stalled(ctx)
     n = 0
     while process_next(ctx):
@@ -300,6 +344,7 @@ class WorkerThread(threading.Thread):
             did = False
             try:
                 if time.monotonic() - last_tick >= self.ctx.settings.tick_interval_s:
+                    requeue_orphaned(self.ctx)
                     retry_stalled(self.ctx)
                     logic.tick(self.ctx)
                     last_tick = time.monotonic()
